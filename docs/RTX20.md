@@ -200,6 +200,8 @@ With MTP off, 8-bit context storage (`-ctk q8_0 -ctv q8_0`) fits 524,288 tokens 
 
 `LLAMA_OUTPUT_CAP=refusal-cap.dat` loads a small file that lowers refusals without touching the model. The file is in GGUF format. We named it `.dat` because Hugging Face otherwise takes it for the model. Without the variable the graph is the same as before.
 
+The same data can also sit inside the model file, so there is only one file to download. `python3 tools/rtx20/pack_cap.py model.gguf refusal-cap.dat out.gguf` copies the model and adds the data as metadata under `output_cap.*`. The engine applies it on its own. `LLAMA_OUTPUT_CAP=0` turns it off, and a file name uses that file instead. Engines that don't know these keys load the model and ignore them.
+
 This model carries four residual streams per token. At the end of a layer the engine takes their mean `m` and does this for each direction `d` in the file:
 
 ```

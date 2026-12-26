@@ -2327,10 +2327,10 @@ index 0000000..8f8be21
 +// MUL_MAT (gate), MUL_MAT (up), GLU, MUL_MAT (down), MUL_MAT (scalar gate), SIGMOID, MUL, ADD. Returns the number of nodes to skip, 0: no match.
 +int ggml_cuda_try_fuse_sx(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
 diff --git a/src/llama-adapter.cpp b/src/llama-adapter.cpp
-index 34651d6..48ae258 100644
+index 34651d6..253be67 100644
 --- a/src/llama-adapter.cpp
 +++ b/src/llama-adapter.cpp
-@@ -4,13 +4,121 @@
+@@ -4,13 +4,151 @@
  #include "llama-mmap.h"
  #include "llama-model.h"
  
@@ -2347,16 +2347,7 @@ index 34651d6..48ae258 100644
  
 +// cap
 +
-+void llama_adapter_cap::init(const llama_model & model) {
-+    const char * fname = getenv("LLAMA_OUTPUT_CAP");
-+    if (fname == nullptr || fname[0] == '\0') {
-+        return;
-+    }
-+    if (model.arch != LLM_ARCH_QWEN4EXP) {
-+        LLAMA_LOG_WARN("%s: LLAMA_OUTPUT_CAP is not supported by this model, ignored\n", __func__);
-+        return;
-+    }
-+
++static llama_cap_data llama_cap_data_from_file(const char * fname, int n_layer) {
 +    ggml_context * ctx_raw = nullptr;
 +    gguf_context_ptr gguf { gguf_init_from_file(fname, { /*.no_alloc =*/ false, /*.ctx =*/ &ctx_raw }) };
 +    if (!gguf) {
@@ -2368,8 +2359,56 @@ index 34651d6..48ae258 100644
 +    if (key < 0 || gguf_get_kv_type(gguf.get(), key) != GGUF_TYPE_FLOAT32) {
 +        throw std::runtime_error(format("%s has no cap.strength", fname));
 +    }
-+    const float strength = gguf_get_val_f32(gguf.get(), key);
 +
++    llama_cap_data data;
++    data.strength = gguf_get_val_f32(gguf.get(), key);
++
++    const auto values = [&](int il, const char * what) {
++        std::vector<float> res;
++        const ggml_tensor * t = ggml_get_tensor(ctx_file.get(), format("cap.%d.%s", il, what).c_str());
++        if (t != nullptr) {
++            if (t->type != GGML_TYPE_F32) {
++                throw std::runtime_error(format("layer %d in %s is not in 32-bit floats", il, fname));
++            }
++            res.assign((const float *) t->data, (const float *) t->data + ggml_nelements(t));
++        }
++        return res;
++    };
++
++    for (int il = 0; il < n_layer; il++) {
++        llama_cap_data::layer l = { values(il, "dir"), values(il, "limit"), values(il, "add") };
++        if (!l.dir.empty() || !l.limit.empty()) {
++            data.layers[il] = std::move(l);
++        }
++    }
++
++    return data;
++}
++
++void llama_adapter_cap::init(const llama_model & model) {
++    const char * env = getenv("LLAMA_OUTPUT_CAP");
++
++    if (env == nullptr || env[0] == '\0') {
++        if (!model.cap_data.layers.empty()) {
++            load(model, model.cap_data, "the model file");
++        }
++        return;
++    }
++    if (strcmp(env, "0") == 0 || strcmp(env, "off") == 0) {
++        if (!model.cap_data.layers.empty()) {
++            LLAMA_LOG_WARN("%s: the output cap in the model file is turned off by LLAMA_OUTPUT_CAP\n", __func__);
++        }
++        return;
++    }
++    if (model.arch != LLM_ARCH_QWEN4EXP) {
++        LLAMA_LOG_WARN("%s: LLAMA_OUTPUT_CAP is not supported by this model, ignored\n", __func__);
++        return;
++    }
++
++    load(model, llama_cap_data_from_file(env, model.hparams.n_layer()), env);
++}
++
++void llama_adapter_cap::load(const llama_model & model, const llama_cap_data & data, const char * from) {
 +    const int64_t n_embd   = model.hparams.n_embd;
 +    const int64_t n_stream = std::max<int64_t>(1, model.hparams.dsv4_hc_mult);
 +    const int64_t n_row    = n_embd*n_stream;
@@ -2377,30 +2416,21 @@ index 34651d6..48ae258 100644
 +
 +    layers.assign(n_layer, {});
 +
-+    for (int il = 0; il < n_layer; il++) {
-+        const ggml_tensor * dir   = ggml_get_tensor(ctx_file.get(), format("cap.%d.dir",   il).c_str());
-+        const ggml_tensor * limit = ggml_get_tensor(ctx_file.get(), format("cap.%d.limit", il).c_str());
-+        const ggml_tensor * add   = ggml_get_tensor(ctx_file.get(), format("cap.%d.add",   il).c_str()); // optional
-+        if (dir == nullptr && limit == nullptr) {
-+            continue;
++    for (const auto & [il, src] : data.layers) {
++        const int64_t k = src.limit.size();
++        if (il < 0 || il >= n_layer || k == 0 || (int64_t) src.dir.size() != n_embd*k || (!src.add.empty() && src.add.size() != src.dir.size())) {
++            throw std::runtime_error(format("layer %d of the output cap in %s does not match the model", il, from));
 +        }
 +
-+        if (dir == nullptr || limit == nullptr || dir->type != GGML_TYPE_F32 || limit->type != GGML_TYPE_F32 ||
-+                dir->ne[0] != n_embd || dir->ne[1] != ggml_nelements(limit) || ggml_nelements(dir) != n_embd*dir->ne[1] ||
-+                (add != nullptr && (add->type != GGML_TYPE_F32 || !ggml_are_same_shape(add, dir)))) {
-+            throw std::runtime_error(format("layer %d in %s does not match the model", il, fname));
-+        }
-+
-+        const int64_t k = dir->ne[1];
-+        const float * d = (const float *) dir->data;
-+        const float * a = add != nullptr ? (const float *) add->data : nullptr;
++        const float * d = src.dir.data();
++        const float * a = src.add.empty() ? nullptr : src.add.data();
 +
 +        std::vector<float> down(n_row*k);
 +        std::vector<float> up  (n_row*k);
 +        for (int64_t j = 0; j < k; j++) {
 +            for (int64_t i = 0; i < n_row; i++) {
 +                down[j*n_row + i] = d[j*n_embd + i % n_embd]/n_stream;
-+                up  [i*k     + j] = a != nullptr ? a[j*n_embd + i % n_embd] : d[j*n_embd + i % n_embd]*-strength;
++                up  [i*k     + j] = a != nullptr ? a[j*n_embd + i % n_embd] : d[j*n_embd + i % n_embd]*-data.strength;
 +            }
 +        }
 +
@@ -2419,19 +2449,19 @@ index 34651d6..48ae258 100644
 +            throw std::runtime_error("failed to allocate the output cap");
 +        }
 +        ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
-+        ggml_backend_tensor_set(l.down,  down.data(),  0, ggml_nbytes(l.down));
-+        ggml_backend_tensor_set(l.up,    up.data(),    0, ggml_nbytes(l.up));
-+        ggml_backend_tensor_set(l.limit, limit->data, 0, ggml_nbytes(l.limit));
++        ggml_backend_tensor_set(l.down,  down.data(),      0, ggml_nbytes(l.down));
++        ggml_backend_tensor_set(l.up,    up.data(),        0, ggml_nbytes(l.up));
++        ggml_backend_tensor_set(l.limit, src.limit.data(), 0, ggml_nbytes(l.limit));
 +
 +        ctxs.push_back(std::move(ctx));
 +        bufs.push_back(std::move(buf));
 +    }
 +
 +    if (bufs.empty()) {
-+        throw std::runtime_error(format("%s has no layers for this model", fname));
++        throw std::runtime_error(format("%s has no output cap layers for this model", from));
 +    }
 +
-+    LLAMA_LOG_WARN("%s: output cap on %zu layers, strength %.2f, from %s\n", __func__, bufs.size(), strength, fname);
++    LLAMA_LOG_WARN("%s: output cap on %zu layers, strength %.2f, from %s\n", __func__, bufs.size(), data.strength, from);
 +}
 +
 +ggml_tensor * llama_adapter_cap::apply_to(ggml_context * ctx, ggml_tensor * res, int il) const {
@@ -2453,16 +2483,36 @@ index 34651d6..48ae258 100644
  
  ggml_tensor * llama_adapter_cvec::tensor_for(int il) const {
 diff --git a/src/llama-adapter.h b/src/llama-adapter.h
-index f0b1e50..3845565 100644
+index f0b1e50..6e30b37 100644
 --- a/src/llama-adapter.h
 +++ b/src/llama-adapter.h
-@@ -14,7 +14,31 @@
+@@ -4,6 +4,7 @@
+ 
+ #include "ggml-cpp.h"
+ 
++#include <map>
+ #include <string>
+ #include <unordered_map>
+ #include <vector>
+@@ -14,7 +15,45 @@
  // llama_adapter_cvec
  //
  
 +// output cap: at the end of a layer, c = dir^T * mean(residual streams); only the part above the layer's limit is removed:
 +//   residual -= strength * relu(c - limit) * dir
-+// loaded from the GGUF named by LLAMA_OUTPUT_CAP, no effect when unset
++struct llama_cap_data {
++    struct layer {
++        std::vector<float> dir;   // [n_embd, k]
++        std::vector<float> limit; // [k]
++        std::vector<float> add;   // [n_embd, k], optional: added instead of -strength*dir
++    };
++
++    float strength = 0.0f;
++    std::map<int, layer> layers;
++};
++
++// taken from the model file's metadata (output_cap.*) if it has any
++// LLAMA_OUTPUT_CAP=<gguf> uses that file instead, LLAMA_OUTPUT_CAP=0 turns the cap off
 +struct llama_adapter_cap {
 +    void init(const llama_model & model);
 +
@@ -2475,6 +2525,8 @@ index f0b1e50..3845565 100644
 +        ggml_tensor * up    = nullptr; // [k, n_embd*n_stream]
 +        ggml_tensor * limit = nullptr; // [k]
 +    };
++
++    void load(const llama_model & model, const llama_cap_data & data, const char * from);
 +
 +    std::vector<layer> layers;
 +
@@ -3091,11 +3143,31 @@ index 5722268..7d91c1e 100644
      llm_graph_input_i * add_input(llm_graph_input_ptr input);
  
      void add_fused_node(llm_graph_fused_node result);
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 74e56ef..d828f92 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -445,6 +445,7 @@ namespace GGUFMeta {
+         return get_key(llm_kv(kid), result, required);
+     }
+ 
++    template bool llama_model_loader::get_key<float>      (const std::string & key, float & result, bool required);
+     template bool llama_model_loader::get_key<bool>       (enum llm_kv kid, bool & result,        bool required);
+     template bool llama_model_loader::get_key<float>      (enum llm_kv kid, float & result,       bool required);
+     template bool llama_model_loader::get_key<uint32_t>   (enum llm_kv kid, uint32_t & result,    bool required);
 diff --git a/src/llama-model.h b/src/llama-model.h
-index 68d295d..43ee302 100644
+index 68d295d..2745e44 100644
 --- a/src/llama-model.h
 +++ b/src/llama-model.h
-@@ -617,6 +617,7 @@ struct llama_layer {
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "llama.h"
++#include "llama-adapter.h"
+ #include "llama-arch.h"
+ #include "llama-graph.h"
+ #include "llama-hparams.h"
+@@ -617,6 +618,7 @@ struct llama_layer {
  
      // MSA
      struct ggml_tensor * index_q_proj = nullptr;
@@ -3103,6 +3175,15 @@ index 68d295d..43ee302 100644
      struct ggml_tensor * index_k_proj = nullptr;
      struct ggml_tensor * index_q_norm = nullptr;
      struct ggml_tensor * index_k_norm = nullptr;
+@@ -842,6 +844,8 @@ struct llama_model {
+     bool attn_rot = true;
+ 
+     // for classifier models
++    llama_cap_data cap_data; // output cap stored in the model file, see llama_adapter_cap
++
+     std::vector<std::string> classifier_labels;
+     std::vector<std::string> decision_labels;
+ 
 diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
 index d8cd441..e18fd97 100644
 --- a/src/llama-sampler.cpp
@@ -3322,7 +3403,7 @@ index f41bf00..93cb7db 100644
          ggml_tensor * build_layer_attn_linear(
               llm_graph_input_rs * inp,
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index f485d91..a802788 100644
+index f485d91..c62e665 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -5,6 +5,7 @@
@@ -3333,7 +3414,25 @@ index f485d91..a802788 100644
  #include <cstring>
  
  // bad metadata must be catchable: GGML_ASSERT aborts the whole process
-@@ -284,15 +285,30 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+@@ -25,6 +26,17 @@ static void qwen4exp_require_arr_len(llama_model_loader & ml, llm_kv kid, uint32
+ }
+ 
+ void llama_model_qwen4exp::load_arch_hparams(llama_model_loader & ml) {
++    if (ml.get_key(std::string("output_cap.strength"), cap_data.strength, false)) {
++        for (uint32_t il = 0; il < hparams.n_layer_all; ++il) {
++            const std::string prefix = "output_cap." + std::to_string(il) + ".";
++            llama_cap_data::layer l;
++            if (ml.get_arr(prefix + "dir", l.dir, false) && ml.get_arr(prefix + "limit", l.limit)) {
++                ml.get_arr(prefix + "add", l.add, false);
++                cap_data.layers[il] = std::move(l);
++            }
++        }
++    }
++
+     ml.get_key_or_arr(LLM_KV_EXPERT_FEED_FORWARD_LENGTH, hparams.n_ff_exp_arr, hparams.n_layer_all, false);
+     ml.get_key(LLM_KV_EXPERT_SHARED_FEED_FORWARD_LENGTH, hparams.n_ff_shexp, false);
+     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
+@@ -284,15 +296,30 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
  
          if (!hparams.is_recr(il)) {
              // full attention: wq holds [q|gate] interleaved per head
@@ -3367,7 +3466,7 @@ index f485d91..a802788 100644
              layer.index_q_norm = create_tensor(tn(LLM_TENSOR_INDEXER_Q_NORM, "weight", il), { idx_dim }, flags);
              layer.index_k_norm = create_tensor(tn(LLM_TENSOR_INDEXER_K_NORM, "weight", il), { idx_dim }, flags);
          } else {
-@@ -609,6 +625,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
+@@ -609,6 +636,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
  
          res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
  
@@ -3375,7 +3474,7 @@ index f485d91..a802788 100644
          res_hc = build_cvec(res_hc, il);
          cb(res_hc, "l_last", il);
      }
-@@ -1030,7 +1047,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+@@ -1030,7 +1058,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
          ggml_tensor *                           cur,
          ggml_tensor *                           inp_pos,
          ggml_tensor **                          sel_rows,
@@ -3386,7 +3485,7 @@ index f485d91..a802788 100644
      const llama_kv_cache_context * mctx_idx = mctx_hyb->get_idx();
  
      const int64_t idx_dim = hparams.indexer_head_size;
-@@ -1041,7 +1060,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+@@ -1041,7 +1071,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
      GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
  
      // cache rows store raw key | pooled key: pooling precedes norm and rotation, so the raw key gets neither
@@ -3395,7 +3494,7 @@ index f485d91..a802788 100644
      cb(k_raw, "indexer_k_raw", il);
  
      ggml_tensor * pzero  = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, idx_dim, n_tokens), 0.0f);
-@@ -1076,7 +1095,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
+@@ -1076,7 +1106,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
      pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
      cb(pooled, "indexer_k", il);
  
@@ -3404,7 +3503,7 @@ index f485d91..a802788 100644
  }
  
  // same as build_qsa_sel, without memory: the ubatch holds the whole sequence
-@@ -1084,7 +1103,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_no_mem(
+@@ -1084,7 +1114,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_no_mem(
          llm_graph_input_kpool * inp_kpool,
          ggml_tensor *           cur,
          ggml_tensor *           inp_pos,
@@ -3415,7 +3514,7 @@ index f485d91..a802788 100644
      const int64_t idx_dim = hparams.indexer_head_size;
      const int64_t kpool   = inp_kpool->kpool;
      const int64_t n_pool  = inp_kpool->pool_mask->ne[0];
-@@ -1092,7 +1113,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_no_mem(
+@@ -1092,7 +1124,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_no_mem(
      GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
  
      // zero rows up to the n_kv sentinel of the padded blocks
@@ -3424,7 +3523,7 @@ index f485d91..a802788 100644
      k_raw = ggml_pad(ctx0, k_raw, 0, inp_kpool->n_kv + 1 - n_tokens, 0, 0);
      cb(k_raw, "indexer_k_raw", il);
  
-@@ -1112,7 +1133,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_no_mem(
+@@ -1112,7 +1144,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel_no_mem(
      cb(pooled, "indexer_k", il);
  
      // n_group is 0 without memory, so there are no row lists
@@ -3433,7 +3532,7 @@ index f485d91..a802788 100644
  }
  
  // score the pooled keys [idx_dim, 1, n_pool], keep the top blocks and the tail
-@@ -1122,14 +1143,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
+@@ -1122,14 +1154,18 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_mask(
          ggml_tensor *           cur,
          ggml_tensor *           inp_pos,
          ggml_tensor **          sel_rows,
@@ -3455,7 +3554,7 @@ index f485d91..a802788 100644
      q = build_norm(q, model.layers[il].index_q_norm, nullptr, LLM_NORM_RMS, il);
      q = build_rope(q, inp_pos, il);
      cb(q, "indexer_q", il);
-@@ -1328,18 +1353,43 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1328,18 +1364,43 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
      // indexer reads the same block input as q/k/v; no cache or no ratio means dense
      const bool qsa = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
  
@@ -3505,7 +3604,7 @@ index f485d91..a802788 100644
      cb(Qcur_full, "Qcur_full", il);
      cb(Kcur, "Kcur", il);
      cb(Vcur, "Vcur", il);
-@@ -1352,7 +1402,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1352,7 +1413,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
      Qcur = build_norm(Qcur, model.layers[il].attn_q_norm, nullptr, LLM_NORM_RMS, il);
      cb(Qcur, "Qcur_normed", il);
  
@@ -3514,7 +3613,7 @@ index f485d91..a802788 100644
      Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
      cb(Kcur, "Kcur_normed", il);
  
-@@ -1362,7 +1412,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
+@@ -1362,7 +1423,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
          ggml_element_size(Qcur_full) * n_embd_head);
      cb(gate, "gate_reshaped", il);
  
@@ -3523,7 +3622,7 @@ index f485d91..a802788 100644
  
      // Apply IMRoPE
      Qcur = build_rope(Qcur, inp_pos, il);
-@@ -1709,7 +1759,12 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
+@@ -1709,7 +1770,12 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
      {
          ggml_tensor * ple = model.per_layer_tok_embd;
  
