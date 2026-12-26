@@ -9,6 +9,7 @@ set(FTQ_CUDA_SOURCES
     src/cuda/ftq_cuda_moe_table.cu
     src/cuda/ftq_cuda_moe_gemm.cu
     src/cuda/ftq_cuda_moe_grouped.cu
+    src/cuda/ftq_cuda_moe_few.cu
     src/cuda/ftq_cuda_moe_prefill_fast.cu
 )
 

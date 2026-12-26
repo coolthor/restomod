@@ -1242,6 +1242,24 @@ static ftq_status build_moe_table_part(
             if (h_experts[e].lut_h2 != ulut_h2) ulut_h2 = nullptr;
         }
         tbl->uniform_lut_h2 = ulut_h2;
+
+        if (ufixed) {
+            const Weights &w0 = h_experts[0];
+            const ptrdiff_t dp = n_slots > 1u ? h_experts[1].payload - w0.payload : 0;
+            const ptrdiff_t ds = n_slots > 1u ? h_experts[1].scales - w0.scales : 0;
+            bool even = (reinterpret_cast<uintptr_t>(w0.payload) & 3u) == 0u && (dp & 3) == 0;
+            for (uint32_t e = 0u; even && e < n_slots; ++e) {
+                const Weights &we = h_experts[e];
+                even = h_valid[e] != 0u && we.tile_row_pitch_bytes == w0.tile_row_pitch_bytes &&
+                       we.payload == w0.payload + ptrdiff_t(e) * dp && we.scales == w0.scales + ptrdiff_t(e) * ds;
+            }
+            tbl->few_ok = even;
+            tbl->few_payload = w0.payload;
+            tbl->few_payload_stride = dp;
+            tbl->few_scales = w0.scales;
+            tbl->few_scales_stride = ds;
+            tbl->few_row_pitch = w0.tile_row_pitch_bytes;
+        }
         FTQ_CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(nullptr));
         *out_table = std::move(tbl);
         return FTQ_OK;

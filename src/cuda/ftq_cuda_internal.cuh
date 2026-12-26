@@ -2358,6 +2358,15 @@ struct ftq_cuda_moe_table {
     uint8_t uniform_lut_bits = 0u;
     const uint32_t *uniform_lut_h2 = nullptr;
 
+    /* Set when the blobs lie at a fixed distance: matrix i is at few_payload + i * few_payload_stride (bytes) and
+       its row scales at few_scales + i * few_scales_stride (floats). See ftq_cuda_moe_few.cuh. */
+    bool few_ok = false;
+    const uint8_t *few_payload = nullptr;
+    ptrdiff_t few_payload_stride = 0;
+    const float *few_scales = nullptr;
+    ptrdiff_t few_scales_stride = 0;
+    size_t few_row_pitch = 0u;
+
     ftq_cuda_internal::Buffer<ftq_cuda_internal::Weights> d_experts;
     ftq_cuda_internal::Buffer<unsigned> d_expert_pr;
     ftq_cuda_internal::Buffer<const uint8_t *> d_signs_in;

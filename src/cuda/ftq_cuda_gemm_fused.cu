@@ -3,6 +3,7 @@
 
 #include "ftq_cuda_internal.cuh"
 #include "ftq_cuda_moe_prefill_fast.cuh"
+#include "ftq_cuda_moe_few.cuh"
 
 using namespace ftq_cuda_internal;
 
@@ -2387,6 +2388,13 @@ ftq_status cuda_moe_gemm_f32_device_with_epilogue(
                       d_x, x_slot_s, x_tok_s, rb, d_y, y_slot_s, y_tok_s, skip_missing, full_aligned, stream);
         }
         const ::ftq_cuda_moe_table *tbl_g = is_packed ? tbl : tbl_gate;
+        if (!is_packed && n_x_slots == 1u && !d_expert_to_slot && !skip_missing && rb.kind == FTQ_BIAS_NONE &&
+            rgb.kind == FTQ_BIAS_NONE) {
+            const ftq_few::GluCall few{tbl_g, tbl, n_tokens, top_k, epilogue->glu_op, glu_alpha, glu_limit,
+                                       d_ids, ids_slot_s, ids_tok_s, d_x, x_tok_s, d_y, y_slot_s, y_tok_s};
+            ftq_status few_st = FTQ_OK;
+            if (ftq_few::launch_glu(ctx, few, stream, &few_st)) return few_st;
+        }
         const unsigned out_tr = out_rows / 16u;
         const unsigned total_glu_ctas = out_tr * n_pairs;
         const bool try_glu_splitk = full_aligned && (ctx->splitk_pool != nullptr) && (ctx->sm_count > 0u) &&
@@ -2693,6 +2701,13 @@ ftq_status cuda_moe_gemm_f32_weighted_reduce(
         if (!(d_y == d_residual && (n_tokens <= 1u || y_row_b == res_row_b))) {
             return FTQ_ERROR_INVALID_ARG;
         }
+    }
+
+    if (!d_expert_to_slot) {
+        const ftq_few::ReduceCall few{tbl, n_tokens, top_k, n_x_slots, d_ids, ids_slot_s, ids_tok_s, d_x, x_slot_s, x_tok_s,
+                                      d_probs, probs_slot_s, probs_tok_s, d_residual, res_row_s, d_y, y_row_s};
+        ftq_status few_st = FTQ_OK;
+        if (ftq_few::launch_reduce(ctx, few, stream, &few_st)) return few_st;
     }
 
     const unsigned tr_dec = (out_rows + 15u) / 16u;
