@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "ftq_cuda_internal.cuh"
+#include "ftq_cuda_moe_few.cuh"
 #include "ftq_cuda_moe_prefill_fast.cuh"
 
 using namespace ftq_cuda_internal;
@@ -1706,7 +1707,7 @@ ftq_status cuda_moe_gemm_f32_device(
     float *d_y, uint64_t y_slot_stride_bytes, uint64_t y_token_stride_bytes,
     cudaStream_t stream, CudaScratchArena *arena) {
     if ((prec_flags & ~(FTQ_PREC_ALLOW_W8A8 | FTQ_PREC_ALLOW_FP16)) != 0u) return FTQ_ERROR_UNSUPPORTED;
-    if ((moe_flags & ~(FTQ_MOE_SKIP_MISSING | FTQ_MOE_KEEP_ROT_OUT)) != 0u) return FTQ_ERROR_UNSUPPORTED;
+    if ((moe_flags & ~(FTQ_MOE_SKIP_MISSING | FTQ_MOE_KEEP_ROT_OUT | FTQ_MOE_FEW_TOKENS)) != 0u) return FTQ_ERROR_UNSUPPORTED;
     DeviceGuard guard;
     FTQ_RETURN_IF_ERROR(bind_moe(ctx, tbl, guard));
     const bool keep_rot_out = (moe_flags & FTQ_MOE_KEEP_ROT_OUT) != 0u;
@@ -1791,6 +1792,15 @@ ftq_status cuda_moe_gemm_f32_device(
     const uint32_t n_pairs = uint32_t(n_pairs_sz);
     const bool overlap = ftq_internal::ranges_overlap(d_x, span_x_b, d_y, span_y_b);
     const bool skip_missing = (moe_flags & FTQ_MOE_SKIP_MISSING) != 0u;
+
+    /* Few tokens of different sequences: one kernel without planning steps; it declines what it was not written for */
+    if ((moe_flags & FTQ_MOE_FEW_TOKENS) != 0u && (prec_flags & FTQ_PREC_ALLOW_FP16) != 0u && !overlap && !skip_missing &&
+        !keep_rot_out && !d_expert_to_slot) {
+        const ftq_few::MatCall few{tbl, n_tokens, top_k, n_x_slots, d_ids, ids_slot_s, ids_tok_s,
+                                   d_x, x_slot_s, x_tok_s, d_y, y_slot_s, y_tok_s};
+        ftq_status few_st = FTQ_OK;
+        if (ftq_few::launch_mat(ctx, few, stream, &few_st)) return few_st;
+    }
 
     CudaScratchArena local_arena(ctx, nullptr, stream);
     CudaScratchArena *eff_arena = arena ? arena : &local_arena;
@@ -1922,7 +1932,7 @@ static ftq_status validate_moe_routed_op(
     if (op->x_dtype != FTQ_DTYPE_BLOCK_I8 && op->act_block_i8 != nullptr) return FTQ_ERROR_INVALID_ARG;
     if (!std::isfinite(op->beta)) return FTQ_ERROR_INVALID_ARG;
 
-    if ((op->flags & ~(FTQ_MOE_SKIP_MISSING | FTQ_MOE_KEEP_ROT_OUT | FTQ_MOE_MISSING_IS_ERROR)) != 0u) {
+    if ((op->flags & ~(FTQ_MOE_SKIP_MISSING | FTQ_MOE_KEEP_ROT_OUT | FTQ_MOE_MISSING_IS_ERROR | FTQ_MOE_FEW_TOKENS)) != 0u) {
         return FTQ_ERROR_UNSUPPORTED;
     }
     if ((op->flags & FTQ_MOE_MISSING_IS_ERROR) != 0u && op->status.handle == 0u) {

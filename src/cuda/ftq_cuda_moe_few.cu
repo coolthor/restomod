@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 /*
- * Routed experts for 1..8 tokens.
+ * Routed experts for few tokens: gate/up for 1..32, down with the weighted sum for 1..8, any one matrix for 1..32.
  *
  * Differences from the general kernels in ftq_cuda_gemm_fused.cu:
  *  - The address of an expert is computed (base + id * stride) instead of read from the table, one memory round
@@ -11,7 +11,8 @@
  *  - With one token there are too few blocks to fill a large GPU, so each block uses more warps, each with fewer
  *    steps to do one after the other.
  *  - Gate/up: when several tokens use the same expert, the block of the first one decodes the weights once and
- *    serves all of them; the other blocks leave at once.
+ *    serves all of them; the other blocks leave at once. Above 8 tokens the general path decodes gate and up in two
+ *    launches of its own, each with planning steps before it; this kernel stays ahead of it well past that point.
  *  - Dependent launch: blocks may start, and copy the lookup table, while the previous kernel still runs. They wait
  *    for it before they read ids or activations.
  *
@@ -50,7 +51,56 @@ struct Bank {
 };
 
 constexpr unsigned LUT_N = 1024u, LUT_SHIFT = 21u, LUT_MASK = LUT_N - 1u;
-constexpr unsigned MAX_PAIRS = 64u;
+constexpr unsigned NO_PAIR = 0xffffu;
+
+/* The pairs that use the same expert: bit i of word g is pair 32 * g + i. */
+template<int G> struct PairSet {
+    uint32_t w[G];
+    __device__ __forceinline__ bool any() const {
+        uint32_t o = 0u;
+        #pragma unroll
+        for (int g = 0; g < G; ++g) o |= w[g];
+        return o != 0u;
+    }
+    __device__ __forceinline__ bool any_before(unsigned p) const {
+        uint32_t o = 0u;
+        #pragma unroll
+        for (int g = 0; g < G; ++g) o |= unsigned(g) < (p >> 5) ? w[g] : unsigned(g) == (p >> 5) ? w[g] & ((1u << (p & 31u)) - 1u) : 0u;
+        return o != 0u;
+    }
+    /* takes the first pair out; NO_PAIR when the set is empty */
+    __device__ __forceinline__ unsigned take() {
+        #pragma unroll
+        for (int g = 0; g < G; ++g) {
+            if (w[g]) {
+                const unsigned p = unsigned(g) * 32u + unsigned(__ffs(w[g]) - 1);
+                w[g] &= w[g] - 1u;
+                return p;
+            }
+        }
+        return NO_PAIR;
+    }
+};
+
+/* The pairs with the same expert as pair `me`, and that expert. Called by a whole warp. */
+template<int G>
+static __device__ __forceinline__ PairSet<G> same_expert(const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s,
+                                                         uint32_t n_pairs, uint32_t top_k, unsigned lane, unsigned me, int32_t &id) {
+    int32_t ids[G];
+    PairSet<G> s;
+    #pragma unroll
+    for (int g = 0; g < G; ++g) {
+        const unsigned p = lane + 32u * unsigned(g);
+        ids[g] = p < n_pairs ? d_ids[ptrdiff_t(p / top_k) * ids_tok_s + ptrdiff_t(p % top_k) * ids_slot_s] : -1;
+    }
+    id = ids[0];
+    #pragma unroll
+    for (int g = 1; g < G; ++g) if ((me >> 5) == unsigned(g)) id = ids[g];
+    id = __shfl_sync(0xffffffffu, id, me & 31u);
+    #pragma unroll
+    for (int g = 0; g < G; ++g) s.w[g] = __ballot_sync(0xffffffffu, ids[g] == id && lane + 32u * unsigned(g) < n_pairs);
+    return s;
+}
 
 struct Pair { uint32_t a, b; };
 
@@ -115,8 +165,9 @@ static __device__ __forceinline__ float glu(uint32_t op, float g, float u, float
 /*
  * Block (tile row, pair): 16 output rows of gate and up for one (token, expert) pair.
  * W warps share the columns; every warp step covers 32 columns. M tokens are served per pass over the weights.
+ * G * 32 is the largest number of pairs.
  */
-template<int NC, int W, int M, int MIN_BLOCKS>
+template<int NC, int W, int M, int MIN_BLOCKS, int G = 2>
 __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_kernel(
     Bank bg, Bank bu, const uint32_t *lut_src, uint32_t n_experts, uint32_t n_pairs, uint32_t top_k, uint32_t steps,
     bool share, const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s, const float *d_x, ptrdiff_t x_tok_s,
@@ -131,22 +182,16 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_kernel(
     wait_for_previous_kernel();
     allow_next_kernel();
 
-    /* Every warp finds the pairs that use the same expert: bit i of `mine` is pair i. */
-    auto id_of = [&](unsigned p) {
-        return p < n_pairs ? d_ids[ptrdiff_t(p / top_k) * ids_tok_s + ptrdiff_t(p % top_k) * ids_slot_s] : -1;
-    };
+    /* Every warp finds the pairs that use the same expert. */
     int32_t id;
-    uint64_t mine;
+    PairSet<G> mine;
     if (share) {
-        const int32_t i0 = id_of(lane), i1 = id_of(lane + 32u);
-        id = __shfl_sync(0xffffffffu, me < 32u ? i0 : i1, me & 31u);
-        const uint32_t m0 = __ballot_sync(0xffffffffu, i0 == id && lane < n_pairs);
-        const uint32_t m1 = __ballot_sync(0xffffffffu, i1 == id && lane + 32u < n_pairs);
-        mine = (uint64_t(m1) << 32) | m0;
-        if (mine & ((uint64_t(1) << me) - 1u)) return;
+        mine = same_expert<G>(d_ids, ids_slot_s, ids_tok_s, n_pairs, top_k, lane, me, id);
+        if (mine.any_before(me)) return;
     } else {
-        id = id_of(me);
-        mine = uint64_t(1) << me;
+        id = d_ids[ptrdiff_t(me / top_k) * ids_tok_s + ptrdiff_t(me % top_k) * ids_slot_s];
+        #pragma unroll
+        for (int g = 0; g < G; ++g) mine.w[g] = (me >> 5) == unsigned(g) ? 1u << (me & 31u) : 0u;
     }
 
     __syncthreads(); /* the lookup table is complete */
@@ -162,14 +207,10 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_kernel(
         u0 = reinterpret_cast<const uint32_t *>(bu.payload + ptrdiff_t(id) * bu.payload_stride + size_t(tr) * bu.row_pitch) + skip;
     }
 
-    while (mine) {
-        /* the next M pairs, 64 = none */
-        unsigned p[M];
+    while (mine.any()) {
+        unsigned p[M]; /* the next M pairs */
         #pragma unroll
-        for (int j = 0; j < M; ++j) {
-            p[j] = mine ? unsigned(__ffsll(mine) - 1) : MAX_PAIRS;
-            mine &= mine - 1u;
-        }
+        for (int j = 0; j < M; ++j) p[j] = mine.take();
         float cg[M], cu[M];
         #pragma unroll
         for (int j = 0; j < M; ++j) cg[j] = cu[j] = 0.0f;
@@ -195,7 +236,7 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_kernel(
                 cu[0] += dot(vu, x0);
                 #pragma unroll
                 for (int j = 1; j < M; ++j) {
-                    if (p[j] < MAX_PAIRS) {
+                    if (p[j] != NO_PAIR) {
                         x0 = load_x(x[j] + size_t(k) * (unsigned(W) * 32u));
                         cg[j] += dot(vg, x0);
                         cu[j] += dot(vu, x0);
@@ -216,10 +257,10 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_kernel(
         /* one half warp per token writes the result */
         const unsigned j = tid >> 4;
         if (j < unsigned(M) && j < unsigned(W) * 2u) {
-            unsigned q = MAX_PAIRS;
+            unsigned q = NO_PAIR;
             #pragma unroll
             for (int i = 0; i < M; ++i) if (j == unsigned(i)) q = p[i];
-            if (q < MAX_PAIRS) {
+            if (q != NO_PAIR) {
                 float v = 0.0f;
                 if (valid) {
                     float sg = 0.0f, su = 0.0f;
@@ -231,7 +272,272 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_kernel(
                 d_y[ptrdiff_t(q / top_k) * y_tok_s + ptrdiff_t(q % top_k) * y_slot_s + ptrdiff_t(row)] = v;
             }
         }
-        if (mine) __syncthreads();
+        if (mine.any()) __syncthreads();
+    }
+}
+
+/*
+ * Many pairs: a block per pair would spend much of its time on its start (lookup table, ids, first words, scales), and only some blocks run at
+ * a time. In the two kernels below a block goes on from one job to the next, and requests the first words of the next job during the last step of
+ * the present one. A job is one pass over the weights of an expert for up to M pairs that use it. Job j goes to block j % gridDim.y.
+ */
+struct Shares {
+    int32_t *ids;   /* expert of every pair, shared memory */
+    uint32_t *lead; /* bit i of word g: pair 32 * g + i is the first of a job, shared memory */
+};
+
+template<int M> struct Job {
+    int32_t id;
+    unsigned p[M]; /* its pairs, NO_PAIR = none; p[0] == NO_PAIR: no job */
+};
+
+/* Fills `s`. Called by all threads of the block; ends with a barrier. */
+template<int G, int M>
+static __device__ __forceinline__ void plan_jobs(const Shares &s, const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s,
+                                                 uint32_t n_pairs, uint32_t top_k, unsigned threads) {
+    const unsigned tid = threadIdx.x;
+    for (unsigned p = tid; p < unsigned(G) * 32u; p += threads)
+        s.ids[p] = p < n_pairs ? d_ids[ptrdiff_t(p / top_k) * ids_tok_s + ptrdiff_t(p % top_k) * ids_slot_s] : -1;
+    __syncthreads();
+    for (unsigned p = tid; p < unsigned(G) * 32u; p += threads) {
+        unsigned before = 0u; /* pairs before p with the same expert */
+        if (p < n_pairs) {
+            const int4 *v = reinterpret_cast<const int4 *>(s.ids);
+            const int32_t id = s.ids[p];
+            for (unsigned q = 0; q < p; q += 4u) {
+                const int4 e = v[q >> 2];
+                before += unsigned(e.x == id) + unsigned(e.y == id && q + 1u < p) + unsigned(e.z == id && q + 2u < p) + unsigned(e.w == id && q + 3u < p);
+            }
+        }
+        const uint32_t bits = __ballot_sync(0xffffffffu, p < n_pairs && before % unsigned(M) == 0u);
+        if ((tid & 31u) == 0u) s.lead[p >> 5] = bits;
+    }
+    __syncthreads();
+}
+
+/* Job number `n`, called by a whole warp. */
+template<int G, int M>
+static __device__ __forceinline__ Job<M> find_job(const Shares &s, unsigned n, unsigned lane) {
+    Job<M> job;
+    job.id = -1;
+    #pragma unroll
+    for (int j = 0; j < M; ++j) job.p[j] = NO_PAIR;
+    unsigned g = 0u;
+    uint32_t w = s.lead[0];
+    for (;;) {
+        const unsigned c = unsigned(__popc(w));
+        if (n < c) break;
+        n -= c;
+        if (++g == unsigned(G)) return job;
+        w = s.lead[g];
+    }
+    for (; n; --n) w &= w - 1u;
+    const unsigned first = g * 32u + unsigned(__ffs(w) - 1);
+    const int32_t id = s.ids[first];
+    PairSet<G> same;
+    #pragma unroll
+    for (int i = 0; i < G; ++i) {
+        const unsigned p = lane + 32u * unsigned(i);
+        same.w[i] = __ballot_sync(0xffffffffu, p >= first && s.ids[p] == id);
+    }
+    #pragma unroll
+    for (int j = 0; j < M; ++j) job.p[j] = same.take();
+    job.id = id;
+    return job;
+}
+
+/* Block (tile row, share of the jobs): gate and up as in moe_few_glu_kernel, the same additions in the same order. */
+template<int NC, int W, int M, int MIN_BLOCKS, int G>
+__global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_jobs_kernel(
+    Bank bg, Bank bu, const uint32_t *lut_src, uint32_t n_experts, uint32_t n_pairs, uint32_t top_k, uint32_t steps,
+    const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s, const float *d_x, ptrdiff_t x_tok_s,
+    uint32_t glu_op, float glu_alpha, float glu_limit, float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s) {
+    __shared__ uint4 lut_vec[LUT_N / 4u];
+    __shared__ int4 s_ids[G * 8];
+    __shared__ uint32_t s_lead[G];
+    __shared__ float part[W][M][2][16];
+    static_assert(W * 2 >= M, "one half warp per pair writes the result");
+    const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, r = lane & 15u, half = lane >> 4, me = tid >> 4;
+    const unsigned tr = blockIdx.x, row = tr * 16u + r;
+    const uint32_t *lut = reinterpret_cast<const uint32_t *>(lut_vec);
+    const Shares shares{reinterpret_cast<int32_t *>(s_ids), s_lead};
+
+    copy_lut(lut_vec, lut_src, unsigned(W) * 32u);
+    wait_for_previous_kernel();
+    allow_next_kernel();
+    plan_jobs<G, M>(shares, d_ids, ids_slot_s, ids_tok_s, n_pairs, top_k, unsigned(W) * 32u);
+
+    const Row<NC> bits(r);
+    constexpr unsigned TW = Row<NC>::tile_words;
+    const unsigned skip = (warp * 2u + half) * TW;
+    auto words = [&](const Bank &b, int32_t id) {
+        return reinterpret_cast<const uint32_t *>(b.payload + ptrdiff_t(id) * b.payload_stride + size_t(tr) * b.row_pitch) + skip;
+    };
+
+    unsigned n = blockIdx.y;
+    Job<M> job = find_job<G, M>(shares, n, lane);
+    if (job.p[0] == NO_PAIR) return;
+    bool valid = uint32_t(job.id) < n_experts;
+    const uint32_t *pg = nullptr, *pu = nullptr;
+    Pair ng{0u, 0u}, nu{0u, 0u};
+    if (valid) {
+        pg = words(bg, job.id);
+        pu = words(bu, job.id);
+        ng = load_words<NC>(pg, bits);
+        nu = load_words<NC>(pu, bits);
+    }
+    for (;;) {
+        n += gridDim.y;
+        const Job<M> next = find_job<G, M>(shares, n, lane);
+        const bool next_valid = next.p[0] != NO_PAIR && uint32_t(next.id) < n_experts;
+        const float scale_g = valid ? bg.scales[ptrdiff_t(job.id) * bg.scales_stride + ptrdiff_t(row)] : 0.0f;
+        const float scale_u = valid ? bu.scales[ptrdiff_t(job.id) * bu.scales_stride + ptrdiff_t(row)] : 0.0f;
+        const float *x[M];
+        float cg[M], cu[M];
+        #pragma unroll
+        for (int j = 0; j < M; ++j) {
+            cg[j] = cu[j] = 0.0f;
+            x[j] = d_x + ptrdiff_t(job.p[j] / top_k) * x_tok_s + (warp * 2u + half) * 16u;
+        }
+        for (unsigned k = 0; k < steps; ++k) {
+            const Pair wg = ng, wu = nu;
+            const bool last = k + 1u == steps;
+            if (last) {
+                if (next_valid) {
+                    pg = words(bg, next.id);
+                    pu = words(bu, next.id);
+                }
+            } else {
+                pg += unsigned(W) * 2u * TW;
+                pu += unsigned(W) * 2u * TW;
+            }
+            if (last ? next_valid : valid) {
+                ng = load_words<NC>(pg, bits);
+                nu = load_words<NC>(pu, bits);
+            }
+            if (!valid) continue;
+            X16 xs = load_x(x[0] + size_t(k) * (unsigned(W) * 32u));
+            uint32_t vg[8], vu[8];
+            decode<NC>(wg, bits, lane, lut, vg);
+            decode<NC>(wu, bits, lane, lut, vu);
+            cg[0] += dot(vg, xs);
+            cu[0] += dot(vu, xs);
+            #pragma unroll
+            for (int j = 1; j < M; ++j) {
+                if (job.p[j] != NO_PAIR) {
+                    xs = load_x(x[j] + size_t(k) * (unsigned(W) * 32u));
+                    cg[j] += dot(vg, xs);
+                    cu[j] += dot(vu, xs);
+                }
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < M; ++j) {
+            cg[j] += __shfl_xor_sync(0xffffffffu, cg[j], 16);
+            cu[j] += __shfl_xor_sync(0xffffffffu, cu[j], 16);
+            if (lane < 16u) {
+                part[warp][j][0][r] = cg[j];
+                part[warp][j][1][r] = cu[j];
+            }
+        }
+        __syncthreads();
+        if (me < unsigned(M)) {
+            unsigned q = NO_PAIR;
+            #pragma unroll
+            for (int i = 0; i < M; ++i) if (me == unsigned(i)) q = job.p[i];
+            if (q != NO_PAIR) {
+                float sg = 0.0f, su = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < W; ++k) { sg += part[k][me][0][r]; su += part[k][me][1][r]; }
+                d_y[ptrdiff_t(q / top_k) * y_tok_s + ptrdiff_t(q % top_k) * y_slot_s + ptrdiff_t(row)] =
+                    valid ? glu(glu_op, sg * scale_g, su * scale_u, glu_alpha, glu_limit) : 0.0f;
+            }
+        }
+        if (next.p[0] == NO_PAIR) return;
+        job = next;
+        valid = next_valid;
+        __syncthreads();
+    }
+}
+
+/* Block (R tile rows, share of the jobs): one matrix, a result per pair. Every warp has a tile row of its own. */
+template<int NC, int R, int M, int MIN_BLOCKS, int G>
+__global__ void __launch_bounds__(R * 32, MIN_BLOCKS) moe_few_mat_jobs_kernel(
+    Bank bank, const uint32_t *lut_src, uint32_t n_experts, uint32_t n_pairs, uint32_t top_k, uint32_t n_x_slots, uint32_t steps,
+    const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s, const float *d_x, ptrdiff_t x_slot_s, ptrdiff_t x_tok_s,
+    float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s) {
+    __shared__ uint4 lut_vec[LUT_N / 4u];
+    __shared__ int4 s_ids[G * 8];
+    __shared__ uint32_t s_lead[G];
+    const unsigned tid = threadIdx.x, lane = tid & 31u, r = lane & 15u, half = lane >> 4;
+    const unsigned tr = blockIdx.x * unsigned(R) + (tid >> 5), row = tr * 16u + r;
+    const uint32_t *lut = reinterpret_cast<const uint32_t *>(lut_vec);
+    const Shares shares{reinterpret_cast<int32_t *>(s_ids), s_lead};
+
+    copy_lut(lut_vec, lut_src, unsigned(R) * 32u);
+    wait_for_previous_kernel();
+    allow_next_kernel();
+    plan_jobs<G, M>(shares, d_ids, ids_slot_s, ids_tok_s, n_pairs, top_k, unsigned(R) * 32u);
+
+    const Row<NC> bits(r);
+    constexpr unsigned TW = Row<NC>::tile_words;
+    auto words = [&](int32_t id) {
+        return reinterpret_cast<const uint32_t *>(bank.payload + ptrdiff_t(id) * bank.payload_stride + size_t(tr) * bank.row_pitch) + half * TW;
+    };
+
+    unsigned n = blockIdx.y;
+    Job<M> job = find_job<G, M>(shares, n, lane);
+    if (job.p[0] == NO_PAIR) return;
+    bool valid = uint32_t(job.id) < n_experts;
+    const uint32_t *pw = nullptr;
+    Pair nw{0u, 0u};
+    if (valid) {
+        pw = words(job.id);
+        nw = load_words<NC>(pw, bits);
+    }
+    for (;;) {
+        n += gridDim.y;
+        const Job<M> next = find_job<G, M>(shares, n, lane);
+        const bool next_valid = next.p[0] != NO_PAIR && uint32_t(next.id) < n_experts;
+        const float scale = valid ? bank.scales[ptrdiff_t(job.id) * bank.scales_stride + ptrdiff_t(row)] : 0.0f;
+        const float *x[M];
+        float c[M];
+        #pragma unroll
+        for (int j = 0; j < M; ++j) {
+            c[j] = 0.0f;
+            x[j] = d_x + ptrdiff_t(job.p[j] / top_k) * x_tok_s + ptrdiff_t(job.p[j] % top_k % n_x_slots) * x_slot_s + half * 16u;
+        }
+        for (unsigned k = 0; k < steps; ++k) {
+            const Pair w = nw;
+            const bool last = k + 1u == steps;
+            if (last) {
+                if (next_valid) pw = words(next.id);
+            } else {
+                pw += 2u * TW;
+            }
+            if (last ? next_valid : valid) nw = load_words<NC>(pw, bits);
+            if (!valid) continue;
+            X16 xs = load_x(x[0] + size_t(k) * 32u);
+            uint32_t v[8];
+            decode<NC>(w, bits, lane, lut, v);
+            c[0] += dot(v, xs);
+            #pragma unroll
+            for (int j = 1; j < M; ++j) {
+                if (job.p[j] != NO_PAIR) {
+                    xs = load_x(x[j] + size_t(k) * 32u);
+                    c[j] += dot(v, xs);
+                }
+            }
+        }
+        #pragma unroll
+        for (int j = 0; j < M; ++j) {
+            c[j] += __shfl_xor_sync(0xffffffffu, c[j], 16);
+            if (lane < 16u && job.p[j] != NO_PAIR)
+                d_y[ptrdiff_t(job.p[j] / top_k) * y_tok_s + ptrdiff_t(job.p[j] % top_k) * y_slot_s + ptrdiff_t(row)] = valid ? c[j] * scale : 0.0f;
+        }
+        if (next.p[0] == NO_PAIR) return;
+        job = next;
+        valid = next_valid;
     }
 }
 
@@ -309,6 +615,13 @@ bool env_on(const char *name, bool otherwise = true) {
     return v ? std::atoi(v) != 0 : otherwise;
 }
 
+/* Gate/up: most tokens per call. 8 = the general path from 9 tokens on. */
+uint32_t glu_max_tokens() {
+    const char *v = std::getenv("FTQ_MOE_FEW_MAX");
+    const int n = v ? std::atoi(v) : int(GLU_MAX_TOKENS);
+    return uint32_t(n < 1 ? 1 : n > int(GLU_MAX_TOKENS) ? int(GLU_MAX_TOKENS) : n);
+}
+
 /* Only measured for, and by default only used on, compute capability 9.0 and up. */
 bool switched_on(const ftq_cuda_ctx *ctx) { return ctx && env_on("FTQ_MOE_FEW", ctx->prop.major >= 9); }
 
@@ -318,6 +631,16 @@ void log_launch(const char *what, unsigned tokens, unsigned nc, unsigned warps) 
 
 Bank bank_of(const ::ftq_cuda_moe_table *t) {
     return Bank{t->few_payload, t->few_payload_stride, t->few_scales, t->few_scales_stride, t->few_row_pitch};
+}
+
+/* Among how many blocks the jobs of a tile row (or a group of them) are shared: about as many blocks as run at a time. FTQ_MOE_FEW_JOBS=0: a block
+ * per pair as before, <n>: n blocks per SM, for measurements. */
+unsigned job_shares(unsigned sms, unsigned groups, unsigned pairs) {
+    const char *v = std::getenv("FTQ_MOE_FEW_JOBS");
+    const unsigned per_sm = v ? unsigned(std::atoi(v)) : 8u;
+    if (per_sm == 0u) return 0u;
+    const unsigned n = (sms * per_sm + groups / 2u) / groups;
+    return n < 1u ? 1u : n < pairs ? n : pairs;
 }
 
 bool table_ok(const ::ftq_cuda_moe_table *t) {
@@ -361,7 +684,8 @@ namespace ftq_few {
 bool launch_glu(const ftq_cuda_ctx *ctx, const GluCall &c, cudaStream_t stream, ftq_status *st) {
     const ::ftq_cuda_moe_table *g = c.gate, *u = c.up;
     const uint64_t pairs = uint64_t(c.n_tokens) * c.top_k;
-    if (!switched_on(ctx) || c.n_tokens < 1u || c.n_tokens > 8u || c.top_k < 1u || pairs > MAX_PAIRS) return false;
+    if (!switched_on(ctx) || c.n_tokens < 1u || c.n_tokens > glu_max_tokens() || c.top_k < 1u || pairs > 256u) return false;
+    if (c.n_tokens <= 8u && pairs > 64u) return false;
     if (!table_ok(g) || !table_ok(u) || g->uniform_nc != u->uniform_nc || g->uniform_lut_h2 != u->uniform_lut_h2 ||
         g->max_slots != u->max_slots || g->rows != u->rows || g->cols != u->cols) return false;
     if (c.glu_op != FTQ_GLU_SWIGLU && c.glu_op != FTQ_GLU_SWIGLU_CLAMP) return false;
@@ -371,7 +695,7 @@ bool launch_glu(const ftq_cuda_ctx *ctx, const GluCall &c, cudaStream_t stream, 
     const unsigned units = grid.x * grid.y, sms = ctx->sm_count;
     const char *share_env = std::getenv("FTQ_MOE_FEW_SHARE");
     const int share_n = share_env ? std::atoi(share_env) : c.n_tokens > 4u ? 4 : 1; /* measured, see the header */
-    const bool share = c.n_tokens > 1u && share_n > 1;
+    const bool share = c.n_tokens > 1u && (share_n > 1 || pairs > 64u);
     const unsigned step_pairs = u->cols / 32u;
     dispatch_rate<RateList<RateTag<32, 0>, RateTag<40, 0>>>(u->uniform_nc, 0u, [&](auto rate) {
         constexpr int NC = decltype(rate)::nc;
@@ -385,7 +709,23 @@ bool launch_glu(const ftq_cuda_ctx *ctx, const GluCall &c, cudaStream_t stream, 
         unsigned warps = units <= sms * 2u ? 16u : units <= sms * 4u ? 8u : 4u;
         if (const char *w_env = std::getenv("FTQ_MOE_FEW_GLU_WARPS")) warps = unsigned(std::atoi(w_env));
         const int m = share ? share_n : 1;
-        if (warps >= 32u) go(moe_few_glu_kernel<NC, 32, 1, 1>, 32u);
+        const unsigned shares = job_shares(sms, 32u, unsigned(pairs));
+        if (pairs > 32u && shares > 0u && shares < pairs && share_n > 1) {
+            log_launch("gate/up jobs", c.n_tokens, NC, shares);
+            auto jobs = [&](auto kernel) {
+                *st = launch(ctx, kernel, dim3(grid.x, shares), 128u, stream, bank_of(g), bank_of(u), u->uniform_lut_h2, u->max_slots,
+                             uint32_t(pairs), c.top_k, step_pairs / 4u, c.ids, c.ids_slot_s, c.ids_tok_s, c.x, c.x_tok_s,
+                             c.glu_op, c.glu_alpha, c.glu_limit, c.y, c.y_slot_s, c.y_tok_s);
+            };
+            if (pairs > 128u) jobs(moe_few_glu_jobs_kernel<NC, 4, 4, 5, 8>);
+            else if (pairs > 64u) jobs(moe_few_glu_jobs_kernel<NC, 4, 4, 5, 4>);
+            else jobs(moe_few_glu_jobs_kernel<NC, 4, 4, 5, 2>);
+            return;
+        }
+        /* many pairs: always shared, 4 tokens per pass (8 are not faster), 4 warps as there are more than enough blocks */
+        if (pairs > 128u) go(moe_few_glu_kernel<NC, 4, 4, 5, 8>, 4u);
+        else if (pairs > 64u) go(moe_few_glu_kernel<NC, 4, 4, 5, 4>, 4u);
+        else if (warps >= 32u) go(moe_few_glu_kernel<NC, 32, 1, 1>, 32u);
         else if (warps >= 16u) {
             if (m > 1) go(moe_few_glu_kernel<NC, 16, 2, 1>, 16u);
             else go(moe_few_glu_kernel<NC, 16, 1, 2>, 16u);
@@ -395,6 +735,30 @@ bool launch_glu(const ftq_cuda_ctx *ctx, const GluCall &c, cudaStream_t stream, 
         } else if (m > 2) go(moe_few_glu_kernel<NC, 4, 4, 5>, 4u);
         else if (m == 2) go(moe_few_glu_kernel<NC, 4, 2, 6>, 4u);
         else go(moe_few_glu_kernel<NC, 4, 1, 8>, 4u);
+    });
+    return true;
+}
+
+bool launch_mat(const ftq_cuda_ctx *ctx, const MatCall &c, cudaStream_t stream, ftq_status *st) {
+    const ::ftq_cuda_moe_table *w = c.tbl;
+    const uint64_t pairs = uint64_t(c.n_tokens) * c.top_k;
+    if (!switched_on(ctx) || !env_on("FTQ_MOE_FEW_MAT") || c.n_tokens < 1u || c.top_k < 1u || pairs > 256u || !table_ok(w)) return false;
+    if (w->rows % 64u != 0u || w->cols < 64u || w->cols % 32u != 0u || (reinterpret_cast<uintptr_t>(c.x) & 15u) != 0u ||
+        (c.x_tok_s & 3) != 0 || (c.x_slot_s & 3) != 0) return false;
+
+    unsigned shares = job_shares(ctx->sm_count, w->rows / 64u, unsigned(pairs));
+    if (shares == 0u) shares = unsigned(pairs);
+    dispatch_rate<RateList<RateTag<32, 0>, RateTag<40, 0>>>(w->uniform_nc, 0u, [&](auto rate) {
+        constexpr int NC = decltype(rate)::nc;
+        log_launch("matrix jobs", c.n_tokens, NC, shares);
+        auto go = [&](auto kernel) {
+            *st = launch(ctx, kernel, dim3(w->rows / 64u, shares), 128u, stream, bank_of(w), w->uniform_lut_h2, w->max_slots,
+                         uint32_t(pairs), c.top_k, c.n_x_slots, w->cols / 32u, c.ids, c.ids_slot_s, c.ids_tok_s,
+                         c.x, c.x_slot_s, c.x_tok_s, c.y, c.y_slot_s, c.y_tok_s);
+        };
+        if (pairs > 128u) go(moe_few_mat_jobs_kernel<NC, 4, 4, 5, 8>);
+        else if (pairs > 64u) go(moe_few_mat_jobs_kernel<NC, 4, 4, 5, 4>);
+        else go(moe_few_mat_jobs_kernel<NC, 4, 4, 5, 2>);
     });
     return true;
 }

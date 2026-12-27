@@ -2,7 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 /*
- * Routed experts for 1..8 tokens: how one matrix row finds its bits inside a tile (host and device),
+ * Routed experts for few tokens: how one matrix row finds its bits inside a tile (host and device),
  * and the entry points of the launchers in ftq_cuda_moe_few.cu.
  *
  * Only the coarse trellis stream is handled (fine_bits == 0) at nc == 32 (2 bits) and nc == 40 (2.5 bits).
@@ -94,18 +94,22 @@ template<> struct Row<40> {
 namespace ftq_few {
 
 /*
- * Both launchers return true when they launched. They return false, having done nothing, when the switch is off or a
+ * The launchers return true when they launched. They return false, having done nothing, when the switch is off or a
  * rate, shape, stride or device is not one they were written for; the caller then goes on with its usual path.
  *
  * Switches, read at every call:
  *   FTQ_MOE_FEW         0 off, 1 on; not set: on for compute capability 9.0 and up
+ *   FTQ_MOE_FEW_MAX     most tokens for gate/up, 1..32; 8 = as before the kernel learned more. Not set: 32
  *   FTQ_MOE_FEW_PDL=0   ordinary launches instead of dependent launches (compute capability 9.0 and up)
  *   FTQ_MOE_FEW_SHARE   how many tokens one pass over an expert's gate/up weights serves: 0 or 1 (decode again for
  *                       every token), 2, 4. Not set: 1 up to 4 tokens, 4 above. Few tokens rarely share an expert,
  *                       and then the search for sharers costs more than it saves.
  *   FTQ_MOE_FEW_GLU_WARPS (4, 8, 16, 32), FTQ_MOE_FEW_REDUCE_WARPS (8, 16, 32): warps per block, for measurements
+ *   FTQ_MOE_FEW_JOBS=0  a block per (token, expert) pair also with many pairs, <n>: jobs shared among n blocks per SM
+ *   FTQ_MOE_FEW_MAT=0   launch_mat off
  *   FTQ_MOE_FEW_LOG=1   one line on stderr per launch
  */
+constexpr uint32_t GLU_MAX_TOKENS = 32u;
 struct GluCall {
     const ::ftq_cuda_moe_table *gate, *up;
     uint32_t n_tokens, top_k, glu_op;
@@ -115,6 +119,16 @@ struct GluCall {
     float *y; ptrdiff_t y_slot_s, y_tok_s;
 };
 bool launch_glu(const ftq_cuda_ctx *ctx, const GluCall &c, cudaStream_t stream, ftq_status *st);
+
+/* One matrix, a result per (token, expert). */
+struct MatCall {
+    const ::ftq_cuda_moe_table *tbl;
+    uint32_t n_tokens, top_k, n_x_slots;
+    const int32_t *ids; ptrdiff_t ids_slot_s, ids_tok_s;
+    const float *x; ptrdiff_t x_slot_s, x_tok_s;
+    float *y; ptrdiff_t y_slot_s, y_tok_s;
+};
+bool launch_mat(const ftq_cuda_ctx *ctx, const MatCall &c, cudaStream_t stream, ftq_status *st);
 
 struct ReduceCall {
     const ::ftq_cuda_moe_table *tbl;

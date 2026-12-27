@@ -350,6 +350,63 @@ On the RTX 2080 Ti, the same change (up to 3 guesses, threshold 0) helps a singl
 
 Reading took 3.1 s for 31,523 tokens, 13.1 s for 126,583 and 29.7 s for 254,416. The 144 questions came out at 105 and 106, in the same range as on the 2080 Ti.
 
+## Several users at once, and a smaller draft model (December 27, 2026)
+
+These numbers are for [Needletail](https://huggingface.co/coolthor/Needletail-35B-A3B-FTQ-GGUF), a 13.4 GB file with 2.5-bit experts, with uncensoring on. Total tokens per second, thinking off, no speculative decoding, 16 slots:
+
+| Users | 1 | 2 | 4 | 8 | 16 |
+|---|---:|---:|---:|---:|---:|
+| RTX 5090, before | 245 | 399 | 586 | 802 | 851 |
+| **RTX 5090, now** | **250** | **420** | **664** | **940** | **1,246** |
+| [NInfer](https://github.com/Neroued/ninfer) with its own 4-bit file (same card, same prompts) | 331 | 540 | 834 | 1,294 | 1,770 |
+
+The "now" row is the median of three rounds; the other two rows were measured once. The card slows down as it heats up: after a long series of runs, 16 users dropped to between 1,074 and 1,182, and the version before to 820.
+
+NInfer is still faster on this card, for one user and for many. Our file is smaller, and the engine also runs on cards that NInfer's 4-bit format is not made for.
+
+You can turn each change off with an environment variable. With a single user, none of them changes the output: 30 of 30 answers matched the previous version on each of three cards, both without speculative decoding and with a fixed draft length.
+
+| Change | Off switch |
+|---|---|
+| The small-batch expert kernels now handle up to 32 tokens per step when several users are active (compute capability 9.0 and up) | `FTQ_MOE_FEW_MAX=8`, `FTQ_MOE_FEW_MAT=0`, `FTQ_MOE_FEW_JOBS=0` |
+| Sampling runs once per step for all users | `LLAMA_SAMPLE_ROWS=0` |
+| With several users, the padded KV cache grows in coarser increments, so fewer steps need a new graph | `LLAMA_KV_PAD_COARSE=0` |
+| Small matrices are split into more blocks, so less of the card sits idle | `GGML_CUDA_FEW_SPLIT=0`, `GGML_CUDA_MMF_SPLIT=0` |
+| Saved states reuse their memory and go through one pinned buffer | `LLAMA_STATE_KEEP_MIB=0`, `GGML_CUDA_STAGING_MIB=0` |
+
+**Adaptive draft length.** When `--spec-draft-n-max` is above 1, the engine now learns how often drafts at each confidence level are accepted and what a token costs on your card, then picks the draft length for each step. `LLAMA_SPEC_DEPTH=0` always uses the maximum. With `--spec-draft-sampling probabilistic`, drafts are verified as a block, which keeps the output distribution exact and accepts slightly more tokens (`LLAMA_SPEC_BLOCK=0` turns it off). The draft length depends on measured timings, so with a draft model and a temperature above 0, the same seed doesn't always give the same answer.
+
+What we use per card:
+
+| Card | One or two users | Four or more |
+|---|---|---|
+| RTX 2080 Ti | MTP 1: `--spec-type draft-mtp --spec-draft-n-max 1` | same |
+| RTX 5090 | draft model, up to 4 tokens; for two users, MTP 1 is just as fast | MTP 1 for four users, no speculation from eight up |
+| GX10 / DGX Spark | draft model, up to 7 tokens | same, up to eight users |
+
+The flags for the draft model:
+
+```
+-md Needletail-draft.gguf -ngld 99 --spec-type draft-dflash2 --spec-draft-p-min 0 \
+  --spec-draft-n-max 4 --spec-draft-sampling probabilistic
+```
+
+Total tokens per second with these settings:
+
+| Users | 1 | 2 | 4 | 8 |
+|---|---:|---:|---:|---:|
+| RTX 2080 Ti, MTP 1 | 108 | 143 | 187 | 224 |
+| RTX 5090, MTP 1 (median of three rounds; 8 users measured once) | 295 | 457 | 663 | 772 |
+| RTX 5090, draft model (median of three rounds) | 359 | 450 | 595 | not run |
+| GX10, no speculation | 65 | 104 | 159 | 220 |
+| GX10, MTP 1 | 83 | 128 | 182 | 229 |
+| GX10, draft model | 121 | 160 | 195 | 235 |
+| GX10, vLLM with a 4-bit file of the base model and its own draft model | 118 | 163 | 216 | 311 |
+
+On the GX10 we are level with vLLM for one and two users and behind it from four on. Build for it with `-DCMAKE_CUDA_ARCHITECTURES=121`; we used CUDA 13.2 and GCC 13.
+
+`Needletail-draft.gguf` is [quant-mind's draft model](https://huggingface.co/quant-mind/Swift-Qwen4-35B-A3B-Dflash2-Agent) with its layers in 4 bits and its own 4-bit copy of the output word table. Without that copy, every draft step reads the big model's 8-bit output table, which took longer than the rest of the step.
+
 ## Not tested
 
 - Other RTX 20-series cards, or a stock 11 GB 2080 Ti. The basic setup, with the author's file and none of the additions, needs 11.8 GB for four slots. With one slot and 8,192 tokens of context (`-np 1 -c 8192`) it uses 10,154 MiB here, so it might fit on an 11 GB card, but we have not tried one. The faster setup is larger and probably won't fit.

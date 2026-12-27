@@ -2366,6 +2366,16 @@ ftq_status cuda_moe_gemm_f32_device_with_epilogue(
                          (!is_packed && tbl_gate && (tbl_gate->has_rot_in || tbl_gate->has_rot_out));
     const bool all_h2_safe = tbl->all_fp16_mma_safe && (is_packed || !tbl_gate || tbl_gate->all_fp16_mma_safe);
 
+    /* Few tokens, separate gate and up: one kernel for both; it declines what it was not written for */
+    if (allow_h2_fast && n_tokens <= ftq_few::GLU_MAX_TOKENS && epilogue->glu_op != FTQ_GLU_NONE && !is_packed && !any_rot &&
+        all_h2_safe && !overlap && n_x_slots == 1u && !d_expert_to_slot && !skip_missing && rb.kind == FTQ_BIAS_NONE &&
+        rgb.kind == FTQ_BIAS_NONE) {
+        const ftq_few::GluCall few{tbl_gate, tbl, n_tokens, top_k, epilogue->glu_op, glu_alpha, glu_limit,
+                                   d_ids, ids_slot_s, ids_tok_s, d_x, x_tok_s, d_y, y_slot_s, y_tok_s};
+        ftq_status few_st = FTQ_OK;
+        if (ftq_few::launch_glu(ctx, few, stream, &few_st)) return few_st;
+    }
+
     /* Fast Path: n_tokens <= 8, ALLOW_FP16, unrotated, no x/y overlap, (out_rows % 16 == 0 for GLU) */
     if (allow_h2_fast && n_tokens <= 8u && n_pairs <= 65535u && !any_rot && all_h2_safe && !overlap &&
         !(epilogue->glu_op == FTQ_GLU_NONE && rb.kind == FTQ_BIAS_FULL && rb.ptr == d_y) &&
@@ -2388,13 +2398,6 @@ ftq_status cuda_moe_gemm_f32_device_with_epilogue(
                       d_x, x_slot_s, x_tok_s, rb, d_y, y_slot_s, y_tok_s, skip_missing, full_aligned, stream);
         }
         const ::ftq_cuda_moe_table *tbl_g = is_packed ? tbl : tbl_gate;
-        if (!is_packed && n_x_slots == 1u && !d_expert_to_slot && !skip_missing && rb.kind == FTQ_BIAS_NONE &&
-            rgb.kind == FTQ_BIAS_NONE) {
-            const ftq_few::GluCall few{tbl_g, tbl, n_tokens, top_k, epilogue->glu_op, glu_alpha, glu_limit,
-                                       d_ids, ids_slot_s, ids_tok_s, d_x, x_tok_s, d_y, y_slot_s, y_tok_s};
-            ftq_status few_st = FTQ_OK;
-            if (ftq_few::launch_glu(ctx, few, stream, &few_st)) return few_st;
-        }
         const unsigned out_tr = out_rows / 16u;
         const unsigned total_glu_ctas = out_tr * n_pairs;
         const bool try_glu_splitk = full_aligned && (ctx->splitk_pool != nullptr) && (ctx->sm_count > 0u) &&

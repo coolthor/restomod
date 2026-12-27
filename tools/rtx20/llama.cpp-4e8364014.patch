@@ -40,8 +40,158 @@ index 6420652..9bd682c 100644
      }
  
      return msgs;
+diff --git a/common/common.cpp b/common/common.cpp
+index 7fd7cb1..44e7d99 100644
+--- a/common/common.cpp
++++ b/common/common.cpp
+@@ -26,6 +26,9 @@
+ #include <fstream>
+ #include <iostream>
+ #include <iterator>
++#include <map>
++#include <mutex>
++#include <new>
+ #include <random>
+ #include <regex>
+ #include <sstream>
+@@ -59,6 +62,10 @@
+ #include <pwd.h>
+ #endif
+ 
++#if defined(__linux__)
++#include <sys/mman.h>
++#endif
++
+ #if defined(_AIX)
+ #include <sys/systemcfg.h>
+ #endif
+@@ -2907,6 +2914,90 @@ void common_prompt_checkpoint::clear() {
+     data_spec.clear();
+ }
+ 
++#if defined(__linux__)
++namespace {
++
++struct common_state_pool {
++    static constexpr size_t BLOCK = 2u << 20; // a huge page
++
++    std::mutex mutex;
++    std::multimap<size_t, void *> blocks; // free blocks by size
++    size_t size = 0;                      // of the free blocks
++
++    const size_t limit = [] {
++        const char * env = getenv("LLAMA_STATE_KEEP_MIB");
++        return (size_t) std::max(0L, env ? atol(env) : 512L) << 20;
++    }();
++
++    // steps of an eighth to a quarter, so that prompts of about the same length share blocks. The part that is not asked for is never touched
++    static size_t block_size(size_t size) {
++        size_t step = BLOCK;
++        while (step*8 < size) {
++            step *= 2;
++        }
++        return (size + step - 1)/step*step;
++    }
++
++    static common_state_pool & get() {
++        static common_state_pool * pool = new common_state_pool; // never destroyed, a static vector may be freed later
++        return *pool;
++    }
++};
++
++}
++
++void * common_state_alloc(size_t size) {
++    auto & pool = common_state_pool::get();
++
++    void * res = nullptr;
++    if (pool.limit == 0 || size < common_state_pool::BLOCK) {
++        res = malloc(std::max<size_t>(size, 1));
++    } else {
++        size = common_state_pool::block_size(size);
++        {
++            std::lock_guard<std::mutex> lock(pool.mutex);
++            const auto it = pool.blocks.find(size);
++            if (it != pool.blocks.end()) {
++                res = it->second;
++                pool.blocks.erase(it);
++                pool.size -= size;
++                return res;
++            }
++        }
++        res = aligned_alloc(common_state_pool::BLOCK, size);
++        if (res != nullptr) {
++            madvise(res, size, MADV_HUGEPAGE);
++        }
++    }
++    if (res == nullptr) {
++        throw std::bad_alloc();
++    }
++    return res;
++}
++
++void common_state_free(void * p, size_t size) {
++    auto & pool = common_state_pool::get();
++
++    if (p != nullptr && pool.limit > 0 && size >= common_state_pool::BLOCK) {
++        size = common_state_pool::block_size(size);
++        std::lock_guard<std::mutex> lock(pool.mutex);
++        // make room: sizes that are not asked for any more would fill the pool, the largest blocks go first
++        while (!pool.blocks.empty() && pool.size + size > pool.limit) {
++            const auto it = std::prev(pool.blocks.end());
++            pool.size -= it->first;
++            free(it->second);
++            pool.blocks.erase(it);
++        }
++        if (pool.size + size <= pool.limit) {
++            pool.blocks.emplace(size, p);
++            pool.size += size;
++            return;
++        }
++    }
++    free(p);
++}
++#endif
++
+ void common_prompt_checkpoint::update_pos(
+         int64_t n_tokens,
+         llama_pos pos_min,
+diff --git a/common/common.h b/common/common.h
+index 57c1e6f..b6e9d18 100644
+--- a/common/common.h
++++ b/common/common.h
+@@ -1361,6 +1361,14 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
+ // prompt utils
+ //
+ 
++#if defined(__linux__)
++// Memory for state copies. A copy is made at every new question and an old one is dropped, and the first touch of fresh pages costs
++// several times the copy itself (WSL, 63 MiB: 20 ms against 3.6 ms), so freed blocks are kept for the next copy.
++// LLAMA_STATE_KEEP_MIB=<n>: how much freed memory is kept, 512 by default, 0 turns it off
++void * common_state_alloc(size_t size);
++void   common_state_free (void * p, size_t size);
++#endif
++
+ // leave default-inserted elements uninitialized; callers must fill them before use
+ template <typename T>
+ struct common_no_init_allocator : std::allocator<T> {
+@@ -1384,6 +1392,14 @@ struct common_no_init_allocator : std::allocator<T> {
+     void deallocate(T * p, size_t n) {
+         munmap(p, n * sizeof(T));
+     }
++#elif defined(__linux__)
++    T * allocate(size_t n) {
++        return (T *) common_state_alloc(n * sizeof(T));
++    }
++
++    void deallocate(T * p, size_t n) {
++        common_state_free(p, n * sizeof(T));
++    }
+ #endif
+ };
+ 
 diff --git a/common/sampling.cpp b/common/sampling.cpp
-index 078bfd9..41ffea1 100644
+index 078bfd9..7c92cc2 100644
 --- a/common/sampling.cpp
 +++ b/common/sampling.cpp
 @@ -188,6 +188,30 @@ std::string common_params_sampling::print() const {
@@ -85,6 +235,160 @@ index 078bfd9..41ffea1 100644
                      samplers.push_back(llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), params.penalty_last_n, params.penalty_repeat, params.penalty_freq, params.penalty_present));
                      break;
                  case COMMON_SAMPLER_TYPE_ADAPTIVE_P:
+@@ -738,6 +765,94 @@ static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
+     return 0.0f;
+ }
+ 
++// The samplers that look back at the words before (penalties, DRY, mirostat, adaptive-p), and a grammar or budget, need one
++// row after the other; XTC draws anew every time it is asked.
++static bool block_accept_ok(const common_sampler * gsmpl) {
++    static const bool off = [] { const char * e = getenv("LLAMA_SPEC_BLOCK"); return e && atoi(e) == 0; }();
++    const auto & p = gsmpl->params;
++    const bool penalties = p.penalty_last_n != 0 && (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f);
++    return !off && !gsmpl->grmr && !gsmpl->rbudget && !penalties && p.dry_multiplier == 0.0f && p.mirostat == 0 && p.adaptive_target < 0.0f && p.xtc_probability <= 0.0f;
++}
++
++// Block verification: "Block Verification Accelerates Speculative Decoding" (Sun et al., https://arxiv.org/abs/2403.10444), algorithm 2.
++// Looks at all drafted tokens together. Keeps the target distribution exactly and never accepts fewer tokens on average than one by one.
++static std::vector<llama_token> accept_block(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, const std::vector<std::vector<llama_token_data>> & draft_q) {
++    const size_t G = draft.size();
++
++    std::vector<std::vector<llama_token_data>> p(G + 1); // the target after each prefix of the draft
++    std::vector<llama_token> fresh(G + 1);               // and a token drawn from it
++
++    for (size_t i = 0; i <= G; ++i) {
++        fresh[i] = common_sampler_sample(gsmpl, ctx, idxs[i], false);
++        const auto * cur_p = common_sampler_get_candidates(gsmpl, false);
++        p[i].assign(cur_p->data, cur_p->data + cur_p->size);
++    }
++
++    std::vector<float> w(G + 1, 1.0f);
++    for (size_t i = 1; i <= G; ++i) {
++        const float q_x = prob_of(draft_q[i - 1].data(), draft_q[i - 1].size(), draft[i - 1]);
++        const float p_x = prob_of(p[i - 1].data(), p[i - 1].size(), draft[i - 1]);
++        w[i] = q_x > 0.0f ? std::min(1.0f, w[i - 1]*p_x/q_x) : 0.0f;
++    }
++
++    // what is left of the target after i accepted tokens once the draft's next step is taken away
++    std::vector<float> rest;
++    auto left = [&](size_t i) {
++        rest.resize(p[i].size());
++        float sum = 0.0f;
++        for (size_t k = 0; k < p[i].size(); ++k) {
++            rest[k] = std::max(0.0f, w[i]*p[i][k].p - prob_of(draft_q[i].data(), draft_q[i].size(), p[i][k].id));
++            sum += rest[k];
++        }
++        return sum;
++    };
++
++    std::uniform_real_distribution<float> uni(0.0f, 1.0f);
++
++    size_t n = G; // the longest prefix whose own draw succeeds
++    for (; n > 0; --n) {
++        float h = w[n];
++        if (n < G && h < 1.0f) {
++            const float sum = left(n);
++            h = sum/(sum + 1.0f - h);
++        }
++        if (uni(gsmpl->rng) < h) {
++            break;
++        }
++    }
++
++    std::vector<llama_token> result(draft.begin(), draft.begin() + n);
++
++    llama_token id = fresh[n];
++    if (n < G) {
++        const float sum = left(n);
++        if (sum > 0.0f) {
++            float u = uni(gsmpl->rng)*sum;
++            for (size_t k = 0; k < rest.size(); ++k) {
++                if (rest[k] > 0.0f) {
++                    id = p[n][k].id;
++                    u -= rest[k];
++                    if (u <= 0.0f) {
++                        break;
++                    }
++                }
++            }
++        }
++    }
++    result.push_back(id);
++
++    // nothing after the end of the answer
++    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
++    for (size_t i = 0; i < result.size(); ++i) {
++        common_sampler_accept(gsmpl, result[i], true);
++        if (llama_vocab_is_eog(vocab, result[i])) {
++            result.resize(i + 1);
++        }
++    }
++
++    return result;
++}
++
+ // Accept a drafted token with probability min(1, p/q), else draw from norm(max(0, p - q)).
+ // Preserves the target distribution exactly, and accepts more often than matching does when the
+ // draft samples instead of taking its argmax.
+@@ -745,6 +860,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
+     GGML_ASSERT(idxs.size()    == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+     GGML_ASSERT(draft_q.size() == draft.size() && "draft_q must have one entry per draft token");
+ 
++    if (block_accept_ok(gsmpl)) {
++        return accept_block(gsmpl, ctx, idxs, draft, draft_q);
++    }
++
+     std::vector<llama_token> result;
+     result.reserve(idxs.size());
+ 
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 79ca8d5..1dd72ca 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1794,7 +1794,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+ 
+                 predecessor = (int32_t) std::distance(scores,
+                         std::max_element(scores, scores + top_k));
+-                if (params.p_min > 0.0f || sample) {
++                if (params.p_min > 0.0f || sample || dp.result_conf) {
+                     // softmax(scores / temp) at the argmax, i.e. 1 / sum(exp((s_k - s_max) / temp))
+                     probs.resize(top_k);
+                     float sum = 0.0f;
+@@ -1805,6 +1805,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
+                     if (1.0f / sum < params.p_min) {
+                         break;
+                     }
++                    if (dp.result_conf) {
++                        dp.result_conf->push_back(1.0f / sum);
++                    }
+                     for (int32_t k = 0; k < top_k; ++k) {
+                         probs[k] /= sum;
+                     }
+@@ -2412,6 +2415,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
++                if (dp.result_conf) {
++                    dp.result_conf->push_back(cur_p->data[0].p);
++                }
++
+                 if (params.n_max <= (int) result.size()) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+diff --git a/common/speculative.h b/common/speculative.h
+index 949114f..ab49803 100644
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -76,6 +76,9 @@ struct common_speculative_draft_params {
+     // candidate distribution per drafted token; set it to make draft-simple, draft-mtp and draft-dflash2 sample
+     std::vector<std::vector<llama_token_data>> * result_q = nullptr;
+ 
++    // how sure draft-mtp and draft-dflash2 are of each step: the largest probability at that step, whatever token was taken
++    std::vector<float> * result_conf = nullptr;
++
+     // the target's temp and seed, read only when the drafter samples probabilistically
+     float    temp = 1.0f;
+     uint32_t seed = LLAMA_DEFAULT_SEED;
 diff --git a/ggml/include/ggml-backend.h b/ggml/include/ggml-backend.h
 index 2c8434b..84bf1a9 100644
 --- a/ggml/include/ggml-backend.h
@@ -103,6 +407,49 @@ index 2c8434b..84bf1a9 100644
  #ifdef  __cplusplus
  }
  #endif
+diff --git a/ggml/include/ggml-sample-rows.h b/ggml/include/ggml-sample-rows.h
+new file mode 100644
+index 0000000..fad3cea
+--- /dev/null
++++ b/ggml/include/ggml-sample-rows.h
+@@ -0,0 +1,25 @@
++#pragma once
++
++// ggml_internal_sample_rows: choose one word for every chain in one step
++//
++//   src[0]  logits F32 [n_vocab, n_rows]
++//   src[1]  I32 [GGML_SAMPLE_ROWS_N_IN, n_chains], one column per chain:
++//             0 row of src[0], -1: the chain is idle and its result is not written
++//             1 k, 1..GGML_SAMPLE_ROWS_K: only the k largest logits are kept
++//             2 top-p (F32), >= 1: off
++//             3 log of min-p (F32), -INFINITY: off
++//             4 1/temperature (F32)
++//             5 random number in [0, 1) (F32)
++//   dst     I32 [GGML_SAMPLE_ROWS_N_OUT, n_chains], one column per chain:
++//             0 the chosen word, 1 the number of candidates n, then in descending order of the logits (equal ones: lowest word first)
++//             GGML_SAMPLE_ROWS_IDS    n words
++//             GGML_SAMPLE_ROWS_LOGITS n logits after top-p, min-p and temperature (F32), -INFINITY: removed
++//             GGML_SAMPLE_ROWS_PROBS  n probabilities (F32)
++
++#define GGML_SAMPLE_ROWS_K      64
++#define GGML_SAMPLE_ROWS_VOCAB  (32*8192) // most words
++#define GGML_SAMPLE_ROWS_N_IN   8
++#define GGML_SAMPLE_ROWS_IDS    2
++#define GGML_SAMPLE_ROWS_LOGITS (GGML_SAMPLE_ROWS_IDS    + GGML_SAMPLE_ROWS_K)
++#define GGML_SAMPLE_ROWS_PROBS  (GGML_SAMPLE_ROWS_LOGITS + GGML_SAMPLE_ROWS_K)
++#define GGML_SAMPLE_ROWS_N_OUT  (GGML_SAMPLE_ROWS_PROBS  + GGML_SAMPLE_ROWS_K)
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index e2228c0..f072009 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -285,6 +285,7 @@ extern "C" {
+     enum ggml_op_hint {
+         GGML_HINT_NONE             = 0,
+         GGML_HINT_SRC0_IS_HADAMARD = 1,
++        GGML_HINT_TOKEN_PER_SEQ    = 2,  // ggml_mul_mat_id: every token belongs to another sequence (a step of several users)
+     };
+ 
+     // model file types
 diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
 index 019f414..f6611cd 100644
 --- a/ggml/src/ggml-backend.cpp
@@ -225,12 +572,126 @@ index 019f414..f6611cd 100644
          } else {
              // similar to ggml_backend_compare_graph_backend
              for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index 1fb89b1..e09e58a 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -7,6 +7,7 @@
+ #include "ggml.h"
+ #include "unary-ops.h"
+ #include "vec.h"
++#include "ggml-sample-rows.h"
+ 
+ #ifdef GGML_USE_FTQ
+ #include "ftq.h"
+@@ -12469,6 +12470,93 @@ static void ggml_compute_forward_internal_saxpy(
+     }
+ }
+ 
++// see ggml-sample-rows.h
++static void ggml_compute_forward_internal_sample_rows(
++        const ggml_compute_params * params,
++        ggml_tensor * dst) {
++    const ggml_tensor * logits = dst->src[0];
++    const ggml_tensor * in     = dst->src[1];
++
++    GGML_ASSERT(logits->type == GGML_TYPE_F32 && in->type == GGML_TYPE_I32 && dst->type == GGML_TYPE_I32);
++    GGML_ASSERT(in->ne[0] == GGML_SAMPLE_ROWS_N_IN && dst->ne[0] == GGML_SAMPLE_ROWS_N_OUT && in->ne[1] == dst->ne[1]);
++
++    if (params->ith != 0) {
++        return;
++    }
++
++    const int32_t n_vocab = (int32_t) logits->ne[0];
++    std::vector<int32_t> ids(n_vocab);
++
++    for (int64_t c = 0; c < dst->ne[1]; c++) {
++        const int32_t * p = (const int32_t *) ((const char *) in->data + c*in->nb[1]);
++        if (p[0] < 0) {
++            continue;
++        }
++        float top_p, log_minp, inv_temp, u;
++        memcpy(&top_p,    p + 2, sizeof(float));
++        memcpy(&log_minp, p + 3, sizeof(float));
++        memcpy(&inv_temp, p + 4, sizeof(float));
++        memcpy(&u,        p + 5, sizeof(float));
++
++        const float * row = (const float *) ((const char *) logits->data + p[0]*logits->nb[1]);
++        const int32_t n   = std::min(p[1], n_vocab);
++
++        for (int32_t i = 0; i < n_vocab; i++) {
++            ids[i] = i;
++        }
++        std::partial_sort(ids.begin(), ids.begin() + n, ids.end(), [row](int32_t a, int32_t b) {
++            return row[a] > row[b] || (row[a] == row[b] && a < b);
++        });
++
++        int32_t * out   = (int32_t *) ((char *) dst->data + c*dst->nb[1]);
++        float   * out_l = (float *) (out + GGML_SAMPLE_ROWS_LOGITS);
++        float   * out_p = (float *) (out + GGML_SAMPLE_ROWS_PROBS);
++
++        const float l_max = row[ids[0]];
++        int32_t keep = n;
++        if (top_p < 1.0f) {
++            float sum = 0.0f;
++            for (int32_t i = 0; i < n; i++) {
++                sum += expf(row[ids[i]] - l_max);
++            }
++            float cdf = 0.0f;
++            for (int32_t i = 0; i < n; i++) {
++                cdf += expf(row[ids[i]] - l_max)*(1.0f/sum);
++                if (!(cdf < top_p)) {
++                    keep = i + 1;
++                    break;
++                }
++            }
++        }
++        if (log_minp > -INFINITY) {
++            int32_t i = 1;
++            while (i < keep && row[ids[i]] - (l_max + log_minp) > 0.0f) {
++                i++;
++            }
++            keep = i;
++        }
++
++        float sum = 0.0f;
++        for (int32_t i = 0; i < n; i++) {
++            out[GGML_SAMPLE_ROWS_IDS + i] = ids[i];
++            out_l[i] = i < keep ? row[ids[i]]*inv_temp : -INFINITY;
++            out_p[i] = i < keep ? expf(out_l[i] - l_max*inv_temp) : 0.0f;
++            sum += out_p[i];
++        }
++        float   cdf    = 0.0f;
++        int32_t chosen = -1;
++        for (int32_t i = 0; i < n; i++) {
++            out_p[i] *= 1.0f/sum;
++            cdf += out_p[i];
++            if (chosen < 0 && cdf > u) {
++                chosen = i;
++            }
++        }
++        out[0] = ids[chosen < 0 ? keep - 1 : chosen];
++        out[1] = n;
++    }
++}
++
+ typedef void (*ggml_internal_op_fun)(const ggml_compute_params * params, ggml_tensor * dst);
+ 
+ static const struct {
+@@ -12477,6 +12565,7 @@ static const struct {
+ } ggml_internal_ops[] = {
+     { "ggml_internal_saxpy",      ggml_compute_forward_internal_saxpy },
+     { "ggml_internal_top_k_rows", ggml_compute_forward_top_k_rows     },
++    { "ggml_internal_sample_rows", ggml_compute_forward_internal_sample_rows },
+ };
+ 
+ static ggml_internal_op_fun ggml_internal_op_find(const char * id) {
 diff --git a/ggml/src/ggml-cuda/attn-kernels.cuh b/ggml/src/ggml-cuda/attn-kernels.cuh
 new file mode 100644
-index 0000000..a7c3040
+index 0000000..1bc823d
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/attn-kernels.cuh
-@@ -0,0 +1,379 @@
+@@ -0,0 +1,380 @@
 +// Merged small steps of the full attention layers of qwen4exp for a few tokens.
 +//   at_all:  block selection when every block is picked: list of cells and mask, straight from the visibility mask
 +//   at_pick: block selection by score: top blocks, list of cells and mask
@@ -238,6 +699,7 @@ index 0000000..a7c3040
 +//   at_qkv:  norm, rotary position and Hadamard rotation of q and k, Hadamard rotation of v, write k and v to the cache
 +// The arithmetic (order of the additions, which product is rounded first) is the one of the separate ggml kernels.
 +// at_yarn and at_pos_idx are copies of rope_yarn and rope_mrope_pos_idx in rope.cu.
++// Doing these steps in a few kernels follows NInfer (https://github.com/Neroued/ninfer, Apache-2.0). The code is our own.
 +#pragma once
 +
 +static constexpr int AT_MAX_TOKENS = 16, AT_MAX_NEW = 32;
@@ -1053,24 +1515,158 @@ index 0000000..4cce230
 +int ggml_cuda_match_attn_sel(const ggml_cgraph * cgraph, int i, ggml_cuda_attn_sel_match & m);
 +
 +int ggml_cuda_try_fuse_attn(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+diff --git a/ggml/src/ggml-cuda/batch-copy.cu b/ggml/src/ggml-cuda/batch-copy.cu
+index 1ed7c0e..a509973 100644
+--- a/ggml/src/ggml-cuda/batch-copy.cu
++++ b/ggml/src/ggml-cuda/batch-copy.cu
+@@ -5,6 +5,10 @@
+ 
+ #include <algorithm>
+ #include <climits>
++#include <cstdlib>
++#include <cstring>
++#include <memory>
++#include <mutex>
+ 
+ #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+ struct ggml_cuda_batch_copy_descriptor {
+@@ -52,6 +56,46 @@ static __global__ void ggml_cuda_batch_copy_kernel(const ggml_cuda_batch_copy_de
+     }
+ }
+ 
++// Pinning and unpinning the CPU span costs far more than the copy (63 MiB under WSL: 26 ms, the copy 1.2 ms), so spans up to a limit go through
++// one pinned buffer that is kept. GGML_CUDA_STAGING_MIB=<n> sets the limit, 128 by default, 0 turns it off.
++struct ggml_cuda_batch_copy_staging {
++    std::mutex mutex;
++    unsigned char * data = nullptr; // never freed: the driver may already be gone when statics are destroyed
++    size_t size = 0;
++
++    static size_t limit() {
++        static const size_t value = [] {
++            const char * env = getenv("GGML_CUDA_STAGING_MIB");
++            const long   mib = env ? atol(env) : 128;
++            return mib > 0 ? (size_t) mib * 1024 * 1024 : 0;
++        }();
++        return value;
++    }
++
++    // the caller holds the mutex
++    bool reserve(size_t span) {
++        if (span > limit()) {
++            return false;
++        }
++        if (span <= size) {
++            return true;
++        }
++        constexpr size_t step = 32 * 1024 * 1024;
++        const size_t size_new = std::min(limit(), (span + step - 1) / step * step);
++        void * ptr = nullptr;
++        if (cudaHostAlloc(&ptr, size_new, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
++            (void) cudaGetLastError();
++            return false;
++        }
++        if (data) {
++            CUDA_CHECK(cudaFreeHost(data));
++        }
++        data = (unsigned char *) ptr;
++        size = size_new;
++        return true;
++    }
++};
++
+ struct ggml_cuda_batch_copy_mapping {
+     void * host = nullptr;
+     unsigned char * device = nullptr;
+@@ -146,13 +190,46 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
+     if (end - begin > payload_bytes && end - begin - payload_bytes > payload_bytes) {
+         return false;
+     }
+-    // Register and map the CPU span for direct kernel access.
+-    ggml_cuda_batch_copy_mapping mapping((void *) begin, end - begin);
+-    if (!mapping.host) {
+-        return false;
++    // Use the pinned buffer when the span fits, otherwise register and map the CPU span for direct kernel access.
++    static ggml_cuda_batch_copy_staging staging;
++    std::unique_lock<std::mutex> staging_lock(staging.mutex);
++    const bool staged = staging.reserve(end - begin);
++    std::unique_ptr<ggml_cuda_batch_copy_mapping> mapping;
++    if (!staged) {
++        staging_lock.unlock();
++        mapping = std::make_unique<ggml_cuda_batch_copy_mapping>((void *) begin, end - begin);
++        if (!mapping->host) {
++            return false;
++        }
++    }
++    // Where the GPU sees data[i]; the pinned buffer has one address for both sides.
++    unsigned char * const mapped = staged ? staging.data : mapping->device;
++    const auto staged_copy = [&]() {
++        // Neighbouring ranges are joined, gaps in the CPU span stay untouched.
++        std::vector<std::pair<uintptr_t, uintptr_t>> spans;
++        spans.reserve(n_reads);
++        for (size_t i = 0; i < n_tensors; ++i) {
++            if (sizes[i]) {
++                spans.emplace_back((uintptr_t) data[i], (uintptr_t) data[i] + sizes[i]);
++            }
++        }
++        std::sort(spans.begin(), spans.end());
++        for (size_t i = 0; i < spans.size();) {
++            const uintptr_t first = spans[i].first;
++            uintptr_t last = spans[i].second;
++            for (++i; i < spans.size() && spans[i].first <= last; ++i) {
++                last = std::max(last, spans[i].second);
++            }
++            unsigned char * host   = (unsigned char *) first;
++            unsigned char * pinned = staging.data + (first - begin);
++            memcpy(to_host ? host : pinned, to_host ? pinned : host, last - first);
++        }
++    };
++    if (staged && !to_host) {
++        staged_copy();
+     }
+     // Reads selected for the kernel; zero means all reads use DMA.
+-    size_t n_reads_kernel = mapping.device && n_reads_small >= min_batch_reads ? n_reads_small : 0;
++    size_t n_reads_kernel = mapped && n_reads_small >= min_batch_reads ? n_reads_small : 0;
+     // Keep descriptor storage alive until the final stream synchronization.
+     constexpr size_t max_batch_descriptors = 128 * 1024;
+     const size_t bytes = std::min(n_reads_kernel, max_batch_descriptors) * sizeof(ggml_cuda_batch_copy_descriptor);
+@@ -178,7 +255,7 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
+                 if (sizes[i] == 0 || sizes[i] > max_kernel_read_bytes) {
+                     continue;
+                 }
+-                auto * host = mapping.device + ((uintptr_t) data[i] - begin);
++                auto * host = mapped + ((uintptr_t) data[i] - begin);
+                 auto * tensor = (unsigned char *) tensors[i]->data + offsets[i];
+                 copies[count++] = {to_host ? tensor : host, to_host ? host : tensor, sizes[i]};
+             }
+@@ -197,13 +274,16 @@ static bool ggml_cuda_copy_tensor_n(int device, cudaMemcpyKind direction,
+     // Keep the CPU span pinned for DMA too; overlapping destinations already declined above.
+     for (size_t i = 0; i < n_tensors; ++i) {
+         if (sizes[i] && (!n_reads_kernel || sizes[i] > max_kernel_read_bytes)) {
+-            void * host = const_cast<void *>(data[i]);
++            void * host = staged ? (void *) (staging.data + ((uintptr_t) data[i] - begin)) : const_cast<void *>(data[i]);
+             void * tensor = (char *) tensors[i]->data + offsets[i];
+             CUDA_CHECK(cudaMemcpyAsync(to_host ? host : tensor, to_host ? tensor : host, sizes[i], direction, cudaStreamPerThread));
+         }
+     }
+     // Wait for transfers before releasing the CPU mapping and descriptor buffers.
+     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
++    if (staged && to_host) {
++        staged_copy();
++    }
+     return true;
+ #endif
+ }
 diff --git a/ggml/src/ggml-cuda/ftq.cu b/ggml/src/ggml-cuda/ftq.cu
-index ce80a12..84a61fc 100644
+index ce80a12..0cc2167 100644
 --- a/ggml/src/ggml-cuda/ftq.cu
 +++ b/ggml/src/ggml-cuda/ftq.cu
-@@ -1182,12 +1182,44 @@ bool ggml_cuda_ftq_ext_up_glu(
+@@ -417,6 +417,63 @@ static bool ggml_cuda_ftq_moe_valid(const ggml_tensor * mm, int64_t max_tokens,
      return true;
  }
  
-+// Up to 6 tokens instead of 4, but only where the FTQ library has its kernels for few tokens (ftq_cuda_moe_few.cu): 2 or 2.5 bits
-+// per weight without a fine part, compute capability 9.0 and up. FTQ_MOE_FEW=0 turns them off, there and here.
-+static int64_t ggml_cuda_ftq_reduce_max_tokens(const ggml_tensor * mm) {
-+    // Above 6 tokens the library's grouped path is as fast or faster, because several tokens then use the same expert.
-+    // GGML_CUDA_FTQ_SUM_TOKENS (4..8) changes the limit, for measurements.
-+    static const int64_t limit = []() {
-+        const char * env = std::getenv("GGML_CUDA_FTQ_SUM_TOKENS");
-+        const int    n   = env != nullptr ? std::atoi(env) : 6;
-+        return (int64_t) std::min(std::max(n, 4), 8);
-+    }();
++// Whether the FTQ library has its kernels for few tokens (ftq_cuda_moe_few.cu) for these experts: 2 or 2.5 bits per weight without
++// a fine part, compute capability 9.0 and up. FTQ_MOE_FEW=0 turns them off, there and here.
++static bool ggml_cuda_ftq_has_few(const ggml_tensor * mm) {
 +    static const bool few = []() {
 +        const char * env = std::getenv("FTQ_MOE_FEW");
 +        if (env != nullptr && std::atoi(env) == 0) {
@@ -1086,15 +1682,72 @@ index ce80a12..84a61fc 100644
 +    }();
 +    const ggml_tensor * w = mm != nullptr ? mm->src[0] : nullptr;
 +    if (!few || w == nullptr) {
-+        return 4;
++        return false;
 +    }
 +    const size_t rest = 64 + 2 * (size_t) w->ne[1]; // header and row scales
 +    const size_t n    = (size_t) w->ne[0] * (size_t) w->ne[1];
-+    return w->nb[2] == rest + n / 4 || w->nb[2] == rest + n * 5 / 16 ? limit : 4;
++    return w->nb[2] == rest + n / 4 || w->nb[2] == rest + n * 5 / 16;
 +}
 +
- bool ggml_cuda_ftq_can_fuse_moe_weighted_reduce(
-         const ggml_tensor * mm, const ggml_tensor * probs, const ggml_tensor * res, const ggml_tensor * dst) {
++// A step of several users, one token each: the library may use its kernels for few tokens for up to 32 of them. They add in F32, the general
++// path in FP16, so a question is still read as before, word for word. FTQ_MOE_FEW_MAT=0 turns the one for a single matrix off, there and here.
++static bool ggml_cuda_ftq_few_users(const ggml_tensor * mm) {
++    static const bool on = []() {
++        const char * env = std::getenv("FTQ_MOE_FEW_MAT");
++        return env == nullptr || std::atoi(env) != 0;
++    }();
++    return on && ggml_get_op_params_i32(mm, 1) == GGML_HINT_TOKEN_PER_SEQ && ggml_cuda_ftq_has_few(mm);
++}
++
++// Most tokens for down and the weighted sum in one step. Above 6 tokens the library's grouped path is as fast or faster, because
++// several tokens then use the same expert. GGML_CUDA_FTQ_SUM_TOKENS (1..8) changes the limit, for measurements.
++static int64_t ggml_cuda_ftq_reduce_max_tokens(const ggml_tensor * mm) {
++    static const int64_t limit = []() {
++        const char * env = std::getenv("GGML_CUDA_FTQ_SUM_TOKENS");
++        const int    n   = env != nullptr ? std::atoi(env) : 6;
++        return (int64_t) std::min(std::max(n, 1), 8);
++    }();
++    return ggml_cuda_ftq_has_few(mm) ? limit : 4;
++}
++
++// Most tokens for gate, up and the activation in one step. FTQ_MOE_FEW_MAX (8..32) sets it, there and here. More than 8 only for a step
++// of several users: a question is still read as before, word for word. (This kernel works in F32, the general path in FP16.)
++static int64_t ggml_cuda_ftq_glu_max_tokens(const ggml_tensor * mm) {
++    static const int64_t limit = []() {
++        const char * env = std::getenv("FTQ_MOE_FEW_MAX");
++        const int    n   = env != nullptr ? std::atoi(env) : 32;
++        return (int64_t) std::min(std::max(n, (int) FTQ_FUSED_MOE_MAX_TOKENS), 32);
++    }();
++    return ggml_cuda_ftq_has_few(mm) && ggml_get_op_params_i32(mm, 1) == GGML_HINT_TOKEN_PER_SEQ ? limit : FTQ_FUSED_MOE_MAX_TOKENS;
++}
++
+ static bool ggml_cuda_ftq_dense_gemv_valid(const ggml_tensor * mm) {
+     if (!mm || mm->op != GGML_OP_MUL_MAT || !ggml_cuda_ftq_supports_op(mm) || !ggml_cuda_ftq_prec_acc_ok(mm)) {
+         return false;
+@@ -485,7 +542,10 @@ bool ggml_cuda_ftq_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * dst
+         return false;
+     }
+ 
+-    const ftq_moe_routed_op mop = ggml_cuda_ftq_make_moe_op(dst, dst, ggml_cuda_ftq_prec_flags(dst, use_moe_w8a8));
++    ftq_moe_routed_op mop = ggml_cuda_ftq_make_moe_op(dst, dst, ggml_cuda_ftq_prec_flags(dst, use_moe_w8a8));
++    if (n_tokens <= 32 && ggml_cuda_ftq_few_users(dst)) {
++        mop.flags |= FTQ_MOE_FEW_TOKENS;
++    }
+     const ftq_cmd cmd = ftq_cmd_cuda(ctx.stream(), ftq_buf_null(), FTQ_CMD_DEFAULT);
+     ggml_cuda_ftq_check(ftq_moe_routed(fctx, &cmd, ftq_proj(tbl.table.get(), 0u), &mop), "ftq_moe_routed");
+ 
+@@ -672,8 +732,8 @@ static bool ggml_cuda_ftq_resolve_mul_mat_glu(
+     }
+ 
+     const bool is_dense = (up->op == GGML_OP_MUL_MAT);
+-    const bool up_ok   = is_dense ? ggml_cuda_ftq_dense_gemv_valid(up)   : ggml_cuda_ftq_moe_valid(up,   FTQ_FUSED_MOE_MAX_TOKENS, true);
+-    const bool gate_ok = is_dense ? ggml_cuda_ftq_dense_gemv_valid(gate) : ggml_cuda_ftq_moe_valid(gate, FTQ_FUSED_MOE_MAX_TOKENS, true);
++    const bool up_ok   = is_dense ? ggml_cuda_ftq_dense_gemv_valid(up)   : ggml_cuda_ftq_moe_valid(up,   ggml_cuda_ftq_glu_max_tokens(up),   true);
++    const bool gate_ok = is_dense ? ggml_cuda_ftq_dense_gemv_valid(gate) : ggml_cuda_ftq_moe_valid(gate, ggml_cuda_ftq_glu_max_tokens(gate), true);
+     if (!up_ok || !gate_ok) {
+         return false;
+     }
+@@ -1187,7 +1247,7 @@ bool ggml_cuda_ftq_can_fuse_moe_weighted_reduce(
      if (!mm || mm->op != GGML_OP_MUL_MAT_ID || !probs || !dst) {
          return false;
      }
@@ -1104,7 +1757,7 @@ index ce80a12..84a61fc 100644
      }
      const int64_t N        = mm->src[0]->ne[1];
 diff --git a/ggml/src/ggml-cuda/fusion.cu b/ggml/src/ggml-cuda/fusion.cu
-index f33bee7..81f2f9d 100644
+index f33bee7..d35d051 100644
 --- a/ggml/src/ggml-cuda/fusion.cu
 +++ b/ggml/src/ggml-cuda/fusion.cu
 @@ -17,6 +17,10 @@
@@ -1118,6 +1771,17 @@ index f33bee7..81f2f9d 100644
  #include "ssm-scan.cuh"
  #include "topk-moe.cuh"
  #include "unary.cuh"
+@@ -291,8 +295,8 @@ static bool ggml_cuda_mul_mat_q_fusion_matches(const ggml_tensor * up, const ggm
+ }
+ 
+ static bool ggml_cuda_should_fuse_mul_mat_q(const ggml_tensor * up, const ggml_tensor * gate, const ggml_tensor * glu) {
+-    // A hinted matmul can be fused, but its unfused path may be faster (e.g. FWHT for GGML_HINT_SRC0_IS_HADAMARD).
+-    if (ggml_get_op_params_i32(up, 1) != GGML_HINT_NONE || ggml_get_op_params_i32(gate, 1) != GGML_HINT_NONE) {
++    // Such a matmul can be fused, but its unfused path may be faster (FWHT). GGML_HINT_TOKEN_PER_SEQ says nothing about the weight and does not matter here.
++    if (ggml_get_op_params_i32(up, 1) == GGML_HINT_SRC0_IS_HADAMARD || ggml_get_op_params_i32(gate, 1) == GGML_HINT_SRC0_IS_HADAMARD) {
+         return false;
+     }
+ 
 @@ -2506,6 +2510,28 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
      }
  #endif
@@ -1211,13 +1875,14 @@ index 8d375d7..9d6ae91 100644
  
 diff --git a/ggml/src/ggml-cuda/gt-kernels.cuh b/ggml/src/ggml-cuda/gt-kernels.cuh
 new file mode 100644
-index 0000000..1a6bb4d
+index 0000000..6498782
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/gt-kernels.cuh
-@@ -0,0 +1,90 @@
+@@ -0,0 +1,91 @@
 +// Merged output step of the linear attention layers of qwen4exp for a few tokens: 2 kernels instead of 5.
 +//   gt_in: RMS norm of each head, times the norm weights, times the sigmoid of the gate; writes the values or the q8 rows for the output matrix
 +//   q8_mv: a Q8_0 matrix times these rows
++// Doing these steps in a few kernels follows NInfer (https://github.com/Neroued/ninfer, Apache-2.0). The code is our own.
 +#pragma once
 +#include "hc3-kernels.cuh"
 +
@@ -1434,10 +2099,10 @@ index 0000000..8e09109
 +int ggml_cuda_try_fuse_gt(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
 diff --git a/ggml/src/ggml-cuda/hc3-kernels.cuh b/ggml/src/ggml-cuda/hc3-kernels.cuh
 new file mode 100644
-index 0000000..fa846a0
+index 0000000..aec1bd0
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/hc3-kernels.cuh
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,217 @@
 +// Merged hyper-connection step of qwen4exp for a few tokens: 3 kernels instead of 9.
 +//   hc3_in  : residual += x * inject gate, RMS norm of each stream, times the norm weights, and the q8 rows for the down matrix
 +//   hc3_down: [down | inject] matrix times scale
@@ -1449,7 +2114,10 @@ index 0000000..fa846a0
 +// The q8 rows of the activations use the same 34-byte raster with zeros where the weights have their scale, so whole aligned words
 +// of the weights can go into the dot product. The activation scales are a float array behind the rows.
 +#pragma once
++#include <algorithm>
 +#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
 +
 +static constexpr int HC3_H = 2048, HC3_S = 4, HC3_K = HC3_H*HC3_S, HC3_R = 256;
 +static constexpr int HC3_KB = HC3_K/32, HC3_RB = HC3_R/32;            // blocks per row
@@ -1508,12 +2176,23 @@ index 0000000..fa846a0
 +    o[2 + (tid % 8)*2] = (uint16_t) ((q[2] & 0xff) | ((q[3] & 0xff) << 8));
 +}
 +
-+// one block per row, a thread per q8 block of the row
++// tokens of this block, blockIdx.y counts the groups of `each` tokens. With more than a few tokens a block per row leaves most of a large GPU
++// empty, so the tokens are shared out over several blocks; the weights then come from the L2 cache for all but the first.
++static __device__ __forceinline__ int hc3_group(const int n_tokens, const int each, int & first) {
++    first = blockIdx.y*each;
++    return min(each, n_tokens - first);
++}
++
++// one block per row and group of tokens, a thread per q8 block of the row
 +// J tokens are computed side by side, a last group that is not full repeats the last token
 +template <int J>
 +static __global__ void __launch_bounds__(HC3_KB, 1) hc3_down(
-+        const uint32_t * w, const uint8_t * q8, float * dst, const int64_t sd1, const float scale, const int n_tokens) {
++        const uint32_t * w, const uint8_t * q8, float * dst, const int64_t sd1, const float scale, const int n_all, const int each) {
 +    ggml_cuda_pdl_lc();
++    int first;
++    const int n_tokens = hc3_group(n_all, each, first);
++    q8  += (int64_t) first*HC3_Q_BYTES;
++    dst += first*sd1;
 +    const int row = blockIdx.x, b = threadIdx.x, k = hc3_word(b);
 +    __shared__ float sums[HC3_MAX_TOKENS][HC3_KB/32];
 +    uint32_t v[9];
@@ -1550,11 +2229,17 @@ index 0000000..fa846a0
 +    }
 +}
 +
-+// a warp per output value: 8 lanes per stream, one q8 block each
++// a warp per output value: 8 lanes per stream, one q8 block each. Blocks as in hc3_down
 +template <int J>
 +static __global__ void __launch_bounds__(HC3_R, 1) hc3_up(
-+        const uint32_t * w, const float * lo, const int64_t sl1, const float * norm, float * dst, const int64_t sd1, const float scale, const int n_tokens) {
++        const uint32_t * w, const float * lo, const int64_t sl1, const float * norm, float * dst, const int64_t sd1, const float scale,
++        const int n_all, const int each) {
 +    ggml_cuda_pdl_lc();
++    int first;
++    const int n_tokens = hc3_group(n_all, each, first);
++    lo   += first*sl1;
++    norm += (int64_t) first*HC3_K;
++    dst  += first*sd1;
 +    extern __shared__ uint8_t smem[];   // per token: HC3_RW words of q8, then HC3_RB scales
 +    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, b = lane % 8, s = lane / 8, h = blockIdx.x*(HC3_R/32) + warp, k = hc3_word(b);
 +    constexpr int stride = HC3_RW*4 + HC3_RB*4;
@@ -1610,12 +2295,37 @@ index 0000000..fa846a0
 +            for (int j = 0; j < J; j++) dst[min(t + j, n_tokens - 1)*sd1 + h] = scale * f[j];
 +    }
 +}
++
++// How a kernel over rows and tokens is launched: j tokens side by side, `each` tokens per block.
++struct hc3_split {
++    int j, each;
++    int groups(const int n_tokens) const { return (n_tokens + each - 1)/each; }
++};
++enum hc3_split_kernel { HC3_DOWN, HC3_UP, SX_GU, SX_DOWN };
++
++// The fastest splits on an RTX 5090. GGML_CUDA_FEW_SPLIT=0: one block for all tokens; GGML_CUDA_FEW_SPLIT=<j>,<each>: for measurements
++static inline hc3_split hc3_split_get(const hc3_split_kernel kernel, const int nt) {
++    static const hc3_split env = [] { hc3_split e = { -1, HC3_MAX_TOKENS }; const char * v = getenv("GGML_CUDA_FEW_SPLIT"); if (v) sscanf(v, "%d,%d", &e.j, &e.each); return e; }();
++    if (env.j > 0) {
++        return { std::min(env.j, nt), env.each };
++    }
++    if (env.j == 0 || nt <= 2) {
++        return { nt <= 2 ? nt : nt <= 4 ? 4 : 8, HC3_MAX_TOKENS };
++    }
++    if (nt <= 4) {
++        return { 2, 2 };
++    }
++    if (nt <= 8) {
++        return kernel == HC3_UP ? hc3_split { 1, 2 } : kernel == SX_DOWN ? hc3_split { 2, 2 } : hc3_split { 2, 4 };
++    }
++    return kernel == SX_GU ? hc3_split { 4, 8 } : hc3_split { 2, 4 };
++}
 diff --git a/ggml/src/ggml-cuda/hc3.cu b/ggml/src/ggml-cuda/hc3.cu
 new file mode 100644
-index 0000000..decadba
+index 0000000..8c011eb
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/hc3.cu
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,172 @@
 +#include "hc3.cuh"
 +
 +#include "common-launch.cuh"
@@ -1775,14 +2485,16 @@ index 0000000..decadba
 +            1.0f, ggml_get_op_params_f32(m.gate_scale, 0), (const float *) m.mul->src[1]->data, ggml_get_op_params_f32(m.norm, 0),
 +            (float *) m.post->data, s(m.post->nb[1]), s(m.post->nb[2]), (float *) m.mul->data, q8.get());
 +
-+    const auto down = nt == 1 ? hc3_down<1> : nt == 2 ? hc3_down<2> : nt <= 4 ? hc3_down<4> : hc3_down<8>;
-+    ggml_cuda_kernel_launch(down, ggml_cuda_kernel_launch_params(dim3((int) m.down->src[0]->ne[1], 1, 1), dim3(HC3_KB, 1, 1), 0, stream),
-+            (const uint32_t *) m.down->src[0]->data, (const uint8_t *) q8.get(), (float *) m.lo->data, s(m.lo->nb[1]), ggml_get_op_params_f32(m.lo, 0), nt);
++    const hc3_split sd = hc3_split_get(HC3_DOWN, nt);
++    const auto down = sd.j == 1 ? hc3_down<1> : sd.j == 2 ? hc3_down<2> : sd.j <= 4 ? hc3_down<4> : hc3_down<8>;
++    ggml_cuda_kernel_launch(down, ggml_cuda_kernel_launch_params(dim3((int) m.down->src[0]->ne[1], sd.groups(nt), 1), dim3(HC3_KB, 1, 1), 0, stream),
++            (const uint32_t *) m.down->src[0]->data, (const uint8_t *) q8.get(), (float *) m.lo->data, s(m.lo->nb[1]), ggml_get_op_params_f32(m.lo, 0), nt, sd.each);
 +
-+    const auto up = nt == 1 ? hc3_up<1> : nt == 2 ? hc3_up<2> : nt <= 4 ? hc3_up<4> : hc3_up<8>;
-+    ggml_cuda_kernel_launch(up, ggml_cuda_kernel_launch_params(dim3(HC3_H/(HC3_R/32), 1, 1), dim3(HC3_R, 1, 1), nt*(HC3_RW + HC3_RB)*4, stream),
++    const hc3_split su = hc3_split_get(HC3_UP, nt);
++    const auto up = su.j == 1 ? hc3_up<1> : su.j == 2 ? hc3_up<2> : su.j <= 4 ? hc3_up<4> : hc3_up<8>;
++    ggml_cuda_kernel_launch(up, ggml_cuda_kernel_launch_params(dim3(HC3_H/(HC3_R/32), su.groups(nt), 1), dim3(HC3_R, 1, 1), std::min(nt, su.each)*(HC3_RW + HC3_RB)*4, stream),
 +            (const uint32_t *) m.up->src[0]->data, (const float *) m.lo->data, s(m.lo->nb[1]), (const float *) m.mul->data,
-+            (float *) m.pre->data, s(m.pre->nb[1]), ggml_get_op_params_f32(m.pre, 0), nt);
++            (float *) m.pre->data, s(m.pre->nb[1]), ggml_get_op_params_f32(m.pre, 0), nt, su.each);
 +
 +    return skip;
 +}
@@ -1825,6 +2537,26 @@ index 0000000..6b23449
 +// any_tokens: match whatever the number of tokens is. For graph_optimize, whose result must not depend on the ubatch size.
 +int  ggml_cuda_match_hc3(const ggml_cgraph * cgraph, int i, ggml_cuda_hc3_match & m, bool any_tokens = false);
 +int  ggml_cuda_try_fuse_hc3(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+diff --git a/ggml/src/ggml-cuda/internal-ops.cu b/ggml/src/ggml-cuda/internal-ops.cu
+index 62ac0ce..69b0861 100644
+--- a/ggml/src/ggml-cuda/internal-ops.cu
++++ b/ggml/src/ggml-cuda/internal-ops.cu
+@@ -2,6 +2,7 @@
+ #include "common-launch.cuh"
+ #include "internal-ops.cuh"
+ #include "top-k-mask.cuh"
++#include "sample-rows.cuh"
+ 
+ #include <algorithm>
+ #include <chrono>
+@@ -1094,6 +1095,7 @@ struct ggml_cuda_internal_op {
+ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
+     { "ggml_internal_saxpy",        ggml_cuda_internal_saxpy_supported,        ggml_cuda_internal_saxpy        },
+     { "ggml_internal_top_k_rows",   ggml_cuda_internal_top_k_rows_supported,   ggml_cuda_op_top_k_rows         },
++    { "ggml_internal_sample_rows",  ggml_cuda_sample_rows_supported,           ggml_cuda_op_sample_rows        },
+ #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
+     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
 diff --git a/ggml/src/ggml-cuda/mm.cu b/ggml/src/ggml-cuda/mm.cu
 index 3e3c063..23bac23 100644
 --- a/ggml/src/ggml-cuda/mm.cu
@@ -1843,6 +2575,84 @@ index 3e3c063..23bac23 100644
          const bool fold = scale_fold && ggml_cuda_should_fuse_mul_mat_vec_q(dst);
          ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst, fold ? &fusion : nullptr);
          return fold;
+diff --git a/ggml/src/ggml-cuda/mmf.cu b/ggml/src/ggml-cuda/mmf.cu
+index ebc838f..954f3c8 100644
+--- a/ggml/src/ggml-cuda/mmf.cu
++++ b/ggml/src/ggml-cuda/mmf.cu
+@@ -4,6 +4,8 @@
+ #include "mmf.cuh"
+ #include "mmid.cuh"
+ 
++#include <cstdlib>
++
+ static __forceinline__ int mmf_get_rows_per_block(const int cc) {
+     if (GGML_CUDA_CC_IS_CDNA(cc)) {
+         return MMF_ROWS_PER_BLOCK_CDNA;
+@@ -12,6 +14,31 @@ static __forceinline__ int mmf_get_rows_per_block(const int cc) {
+     }
+ }
+ 
++// Columns of dst per block. A matrix of few rows fills few blocks (256 rows: 8), and a block that computes all columns takes long while most
++// of the GPU is idle. With fewer columns per block there are more blocks. The sums do not change: a column does not depend on the others.
++// GGML_CUDA_MMF_SPLIT=0: all columns in one block, <n>: n columns where n divides their number, for measurements.
++static int64_t mmf_get_split(const int64_t nrows, const int64_t ncols, const int rows_per_block) {
++    static const int env = [] { const char * v = getenv("GGML_CUDA_MMF_SPLIT"); return v ? atoi(v) : -1; }();
++    constexpr int64_t max_blocks = 256;
++    if (env == 0 || ncols < 2) {
++        return ncols;
++    }
++    if (env > 0) {
++        return ncols % env == 0 ? env : ncols;
++    }
++    int64_t each = 1; // the smallest divisor from 2 on, or 1 when there is none but the number itself
++    for (int64_t n = 2; n < ncols; ++n) {
++        if (ncols % n == 0) {
++            each = n;
++            break;
++        }
++    }
++    while (each < ncols && (ncols % each != 0 || nrows/rows_per_block*(ncols/each) > max_blocks)) {
++        ++each;
++    }
++    return each;
++}
++
+ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, ggml_tensor * dst) {
+     GGML_ASSERT(        src1->type == GGML_TYPE_F32);
+     GGML_ASSERT(!ids ||  ids->type == GGML_TYPE_I32);
+@@ -55,12 +82,12 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
+     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec_dev;
+ 
+     // For MUL_MAT_ID the memory layout is different than for MUL_MAT:
+-    const int64_t ncols_dst          = ids ? ne2  : ne1;
+-    const int64_t nchannels_dst      = ids ? ne1 : ne2;
++    int64_t ncols_dst                = ids ? ne2  : ne1;
++    int64_t nchannels_dst            = ids ? ne1 : ne2;
+ 
+     const int64_t stride_col_dst     = ids ? s2   : s1;
+     const int64_t stride_col_y       = ids ? s12  : s11;
+-    const int64_t stride_channel_dst = ids ? s1 : s2;
++    int64_t stride_channel_dst       = ids ? s1 : s2;
+ 
+     int64_t stride_channel_y         = ids ? s11  : s12;
+     int64_t nchannels_y              = ids ? ne11 : ne12;
+@@ -105,6 +132,16 @@ void ggml_cuda_mul_mat_f(ggml_backend_cuda_context & ctx, const ggml_tensor * sr
+     const int cc        = ggml_cuda_info().devices[device].cc;
+     const int rows_per_block = mmf_get_rows_per_block(cc);
+ 
++    if (!ids && ne02 == 1 && ne2 == 1 && ne3 == 1) {
++        // groups of columns as channels that share the matrix
++        const int64_t each = mmf_get_split(ne01, ncols_dst, rows_per_block);
++        nchannels_y        = ncols_dst/each;
++        nchannels_dst      = ncols_dst/each;
++        stride_channel_y   = each*stride_col_y;
++        stride_channel_dst = each*stride_col_dst;
++        ncols_dst          = each;
++    }
++
+     switch (src0->type) {
+         case GGML_TYPE_F32: {
+             const float * src0_d = (const float *) src0->data;
 diff --git a/ggml/src/ggml-cuda/mmq-few.cu b/ggml/src/ggml-cuda/mmq-few.cu
 index 6d67446..f502518 100644
 --- a/ggml/src/ggml-cuda/mmq-few.cu
@@ -2056,12 +2866,370 @@ index 0fbe23d..56e264c 100644
  // Returns the maximum batch size for which MMVQ should be used for MUL_MAT_ID,
  // based on the quantization type and GPU architecture (compute capability).
  int get_mmvq_mmid_max_batch(ggml_type type, int cc);
+diff --git a/ggml/src/ggml-cuda/sample-rows.cu b/ggml/src/ggml-cuda/sample-rows.cu
+new file mode 100644
+index 0000000..df130cd
+--- /dev/null
++++ b/ggml/src/ggml-cuda/sample-rows.cu
+@@ -0,0 +1,340 @@
++#include "common-context.cuh"
++#include "common-reduce.cuh"
++#include "sample-rows.cuh"
++#include "ggml-sample-rows.h"
++
++// Two kernels for all chains together. The first cuts the words of a row into chunks and keeps the k best of each, the second
++// merges the chunks of a chain and does the rest: sort, top-p, min-p, temperature, draw.
++// (The usual chain takes about 40 launches per user, and each of its top-k passes reads the whole row again.)
++
++constexpr int SR_WARPS   = 8;
++constexpr int SR_THREADS = 256;
++constexpr int SR_EACH    = 32;                   // most elements per thread
++constexpr int SR_CHUNK   = SR_THREADS*SR_EACH;   // words per block of the first kernel
++constexpr int SR_K       = GGML_SAMPLE_ROWS_K;
++constexpr int SR_CHUNKS  = SR_CHUNK/(4*SR_K);    // most chunks per row: their best fill a quarter of the elements of a block
++
++static_assert(SR_CHUNKS*SR_CHUNK >= GGML_SAMPLE_ROWS_VOCAB, "too few chunks");
++static_assert(SR_K <= SR_THREADS, "the first bound needs k threads");
++
++struct sr_pair {
++    uint32_t key;
++    int32_t  id;
++};
++
++// the order of the floats as the order of unsigned numbers
++static __device__ __forceinline__ uint32_t sr_key(float value) {
++    const uint32_t bits = __float_as_uint(value + 0.0f); // -0 and 0 are equal
++    return bits ^ ((uint32_t) (-(int32_t) (bits >> 31)) | 0x80000000U);
++}
++static __device__ __forceinline__ float sr_value(uint32_t key) {
++    return __uint_as_float(key & 0x80000000U ? key ^ 0x80000000U : ~key);
++}
++
++// Element i of thread t is held in column t, bit i of `have` says that it exists. Returns the bits of the elements among the k
++// largest of the block, equal keys: lowest id first. Exact for any input.
++template <typename Key, typename Id>
++static __device__ __forceinline__ uint32_t sr_keep_best(uint32_t have, const int k, int (&warp_n)[SR_WARPS], const Key & key, const Id & id) {
++    const int warp = threadIdx.x/WARP_SIZE;
++    const int lane = threadIdx.x%WARP_SIZE;
++
++    // elements of the block for which f holds
++    auto count = [&](const auto & f) {
++        int n = 0;
++        for (uint32_t m = have; m; m &= m - 1) {
++            n += f(__ffs(m) - 1) ? 1 : 0;
++        }
++        n = warp_reduce_sum(n);
++        if (lane == 0) {
++            warp_n[warp] = n;
++        }
++        __syncthreads();
++        n = 0;
++        for (int w = 0; w < SR_WARPS; ++w) {
++            n += warp_n[w];
++        }
++        __syncthreads();
++        return n;
++    };
++
++    if (count([&](int) { return true; }) <= k) {
++        return have;
++    }
++
++    // the k-th largest of the threads' own largest keys is a lower bound for the k-th largest key, and leaves few elements
++    uint32_t best = 0;
++    for (uint32_t m = have; m; m &= m - 1) {
++        best = max(best, key(__ffs(m) - 1));
++    }
++    uint32_t lo = 0; // at least k elements are >= lo
++    for (int b = 31; b >= 0; --b) {
++        const uint32_t t = lo | (1U << b);
++        if (__syncthreads_count(have != 0 && best >= t) >= k) {
++            lo = t;
++        }
++    }
++    uint32_t left = 0;
++    for (uint32_t m = have; m; m &= m - 1) {
++        const int i = __ffs(m) - 1;
++        left |= key(i) >= lo ? 1U << i : 0U;
++    }
++    have = left;
++
++    // fewer than k elements are > hi
++    uint32_t hi = 0;
++    for (int b = 31; b >= 0; --b) {
++        const uint32_t t = hi | (1U << b);
++        if (__syncthreads_or(have != 0 && best >= t)) {
++            hi = t;
++        }
++    }
++    while (lo < hi) {
++        const uint32_t mid = lo + (hi - lo)/2 + 1;
++        if (count([&](int i) { return key(i) >= mid; }) >= k) {
++            lo = mid;
++        } else {
++            hi = mid - 1;
++        }
++    }
++
++    // several elements can have the key lo
++    int id_max = INT_MAX;
++    if (count([&](int) { return true; }) > k && count([&](int i) { return key(i) >= lo; }) > k) {
++        int a = 0;
++        int b = INT_MAX;
++        while (a < b) {
++            const int mid = a + (b - a)/2;
++            if (count([&](int i) { return key(i) > lo || (key(i) == lo && id(i) <= mid); }) >= k) {
++                b = mid;
++            } else {
++                a = mid + 1;
++            }
++        }
++        id_max = a;
++    }
++
++    left = 0;
++    for (uint32_t m = have; m; m &= m - 1) {
++        const int i = __ffs(m) - 1;
++        left |= key(i) > lo || (key(i) == lo && id(i) <= id_max) ? 1U << i : 0U;
++    }
++    return left;
++}
++
++// block (chunk, chain): the k best words of the chunk
++static __global__ void sample_rows_chunk_kernel(
++        const float * logits, const int64_t row_stride, const int32_t * in, const int32_t n_vocab, sr_pair * cand, int32_t * cand_n) {
++    __shared__ uint32_t s_key[SR_CHUNK];
++    __shared__ int      warp_n[SR_WARPS];
++    __shared__ int      n_out;
++
++    const int       tid   = threadIdx.x;
++    const int       chunk = blockIdx.x;
++    const int       chain = blockIdx.y;
++    const int32_t * p     = in + chain*GGML_SAMPLE_ROWS_N_IN;
++
++    if (p[0] < 0) {
++        return;
++    }
++
++    const float * row = logits + p[0]*row_stride + chunk*SR_CHUNK;
++    const int     n   = min(SR_CHUNK, n_vocab - chunk*SR_CHUNK);
++
++    uint32_t have = 0;
++    for (int i = 0; i < SR_EACH && i*SR_THREADS + tid < n; ++i) {
++        s_key[i*SR_THREADS + tid] = sr_key(row[i*SR_THREADS + tid]);
++        have |= 1U << i;
++    }
++    if (tid == 0) {
++        n_out = 0;
++    }
++
++    have = sr_keep_best(have, p[1], warp_n,
++        [&](int i) { return s_key[i*SR_THREADS + tid]; },
++        [&](int i) { return i*SR_THREADS + tid; });
++
++    sr_pair * out = cand + (chain*SR_CHUNKS + chunk)*SR_K;
++    if (have) {
++        int at = atomicAdd(&n_out, __popc(have));
++        for (uint32_t m = have; m; m &= m - 1) {
++            const int i = __ffs(m) - 1;
++            out[at++] = { s_key[i*SR_THREADS + tid], chunk*SR_CHUNK + i*SR_THREADS + tid };
++        }
++    }
++    __syncthreads();
++    if (tid == 0) {
++        cand_n[chain*SR_CHUNKS + chunk] = n_out;
++    }
++}
++
++// block chain: the k best of the chunks, then the draw
++static __global__ void sample_rows_draw_kernel(
++        const int32_t * in, const int n_chunks, const sr_pair * cand, const int32_t * cand_n, int32_t * dst) {
++    __shared__ uint32_t s_key[SR_CHUNKS*SR_K];
++    __shared__ int32_t  s_id [SR_CHUNKS*SR_K];
++    __shared__ int      warp_n[SR_WARPS];
++    __shared__ int      n_out;
++    __shared__ uint32_t f_key[SR_K]; // the k best
++    __shared__ int32_t  f_id [SR_K];
++    __shared__ float    logit[SR_K]; // sorted
++    __shared__ float    prob [SR_K];
++
++    const int       tid   = threadIdx.x;
++    const int       chain = blockIdx.x;
++    const int32_t * p     = in + chain*GGML_SAMPLE_ROWS_N_IN;
++
++    if (p[0] < 0) {
++        return;
++    }
++
++    const float top_p    = __int_as_float(p[2]);
++    const float log_minp = __int_as_float(p[3]);
++    const float inv_temp = __int_as_float(p[4]);
++    const float u        = __int_as_float(p[5]);
++
++    cand   += chain*SR_CHUNKS*SR_K;
++    cand_n += chain*SR_CHUNKS;
++    dst    += chain*GGML_SAMPLE_ROWS_N_OUT;
++
++    uint32_t have = 0;
++    for (int e = tid, i = 0; e < n_chunks*SR_K; e += SR_THREADS, ++i) {
++        if (e%SR_K < cand_n[e/SR_K]) {
++            s_key[e] = cand[e].key;
++            s_id [e] = cand[e].id;
++            have |= 1U << i;
++        }
++    }
++    if (tid == 0) {
++        n_out = 0;
++    }
++
++    have = sr_keep_best(have, p[1], warp_n,
++        [&](int i) { return s_key[i*SR_THREADS + tid]; },
++        [&](int i) { return s_id [i*SR_THREADS + tid]; });
++
++    if (have) {
++        int at = atomicAdd(&n_out, __popc(have));
++        for (uint32_t m = have; m; m &= m - 1) {
++            const int e = (__ffs(m) - 1)*SR_THREADS + tid;
++            f_key[at] = s_key[e];
++            f_id [at] = s_id [e];
++            ++at;
++        }
++    }
++    __syncthreads();
++    const int n = n_out;
++
++    // sort: the place of an element is the number of elements before it
++    float l = 0.0f;
++    int   r = -1;
++    if (tid < n) {
++        r = 0;
++        for (int j = 0; j < n; ++j) {
++            r += f_key[j] > f_key[tid] || (f_key[j] == f_key[tid] && f_id[j] < f_id[tid]);
++        }
++        l = sr_value(f_key[tid]);
++        logit[r] = l;
++        dst[GGML_SAMPLE_ROWS_IDS + r] = f_id[tid];
++    }
++    __syncthreads();
++    const float l_max = logit[0];
++
++    // top-p keeps the words up to and including the one that brings the sum to top_p, min-p those above a share of the best one
++    if (tid < n) {
++        prob[r] = expf(l - l_max);
++    }
++    __syncthreads();
++    if (tid == 0) {
++        int keep = n;
++        if (top_p < 1.0f) {
++            float sum = 0.0f;
++            for (int i = 0; i < n; ++i) {
++                sum += prob[i];
++            }
++            const float inv = 1.0f/sum;
++            float cdf = 0.0f;
++            for (int i = 0; i < n; ++i) {
++                cdf += prob[i]*inv;
++                if (!(cdf < top_p)) {
++                    keep = i + 1;
++                    break;
++                }
++            }
++        }
++        if (log_minp > -INFINITY) {
++            const float limit = l_max + log_minp;
++            int i = 1; // the best one always stays
++            while (i < keep && logit[i] - limit > 0.0f) {
++                ++i;
++            }
++            keep = i;
++        }
++        n_out = keep;
++    }
++    __syncthreads();
++    const int keep = n_out;
++
++    // temperature and the final probabilities
++    if (tid < n) {
++        l       = r < keep ? l*inv_temp : -INFINITY;
++        prob[r] = r < keep ? expf(l - l_max*inv_temp) : 0.0f;
++        dst[GGML_SAMPLE_ROWS_LOGITS + r] = __float_as_int(l);
++    }
++    __syncthreads();
++    if (tid == 0) {
++        float sum = 0.0f;
++        for (int i = 0; i < keep; ++i) {
++            sum += prob[i];
++        }
++        const float inv = 1.0f/sum;
++        float cdf    = 0.0f;
++        int   chosen = -1;
++        for (int i = 0; i < n; ++i) {
++            const float q = i < keep ? prob[i]*inv : 0.0f;
++            cdf += q;
++            if (chosen < 0 && cdf > u) {
++                chosen = i;
++            }
++            dst[GGML_SAMPLE_ROWS_PROBS + i] = __float_as_int(q);
++        }
++        if (chosen < 0) { // the sum is a rounding error below 1
++            chosen = keep - 1;
++        }
++        dst[0] = dst[GGML_SAMPLE_ROWS_IDS + chosen];
++        dst[1] = n;
++    }
++}
++
++bool ggml_cuda_sample_rows_supported(const ggml_tensor * op) {
++    const ggml_tensor * logits = op->src[0];
++    const ggml_tensor * in     = op->src[1];
++    return logits != nullptr && in != nullptr && logits->type == GGML_TYPE_F32 && in->type == GGML_TYPE_I32 && op->type == GGML_TYPE_I32 &&
++        logits->ne[0] <= GGML_SAMPLE_ROWS_VOCAB && logits->ne[2] == 1 && logits->ne[3] == 1 && logits->nb[0] == sizeof(float) &&
++        in->ne[0] == GGML_SAMPLE_ROWS_N_IN && op->ne[0] == GGML_SAMPLE_ROWS_N_OUT && in->ne[1] == op->ne[1] && op->ne[1] <= 65535 &&
++        ggml_is_contiguous(in) && ggml_is_contiguous(op);
++}
++
++void ggml_cuda_op_sample_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
++    const ggml_tensor * logits = dst->src[0];
++    const ggml_tensor * in     = dst->src[1];
++
++    GGML_ASSERT(ggml_cuda_sample_rows_supported(dst));
++
++    if (ggml_nelements(logits) == 0) {
++        return; // no output row: every chain is idle
++    }
++
++    const int n_vocab  = logits->ne[0];
++    const int n_chains = dst->ne[1];
++    const int n_chunks = (n_vocab + SR_CHUNK - 1)/SR_CHUNK;
++
++    ggml_cuda_pool_alloc<sr_pair> cand  (ctx.pool(), (size_t) n_chains*SR_CHUNKS*SR_K);
++    ggml_cuda_pool_alloc<int32_t> cand_n(ctx.pool(), (size_t) n_chains*SR_CHUNKS);
++
++    cudaStream_t stream = ctx.stream();
++
++    sample_rows_chunk_kernel<<<dim3(n_chunks, n_chains), SR_THREADS, 0, stream>>>(
++        (const float *) logits->data, logits->nb[1]/sizeof(float), (const int32_t *) in->data, n_vocab, cand.get(), cand_n.get());
++    sample_rows_draw_kernel<<<n_chains, SR_THREADS, 0, stream>>>(
++        (const int32_t *) in->data, n_chunks, cand.get(), cand_n.get(), (int32_t *) dst->data);
++}
+diff --git a/ggml/src/ggml-cuda/sample-rows.cuh b/ggml/src/ggml-cuda/sample-rows.cuh
+new file mode 100644
+index 0000000..3108301
+--- /dev/null
++++ b/ggml/src/ggml-cuda/sample-rows.cuh
+@@ -0,0 +1,6 @@
++#include "common-context.cuh"
++
++// see ggml-sample-rows.h
++bool ggml_cuda_sample_rows_supported(const ggml_tensor * op);
++
++void ggml_cuda_op_sample_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 diff --git a/ggml/src/ggml-cuda/sx-kernels.cuh b/ggml/src/ggml-cuda/sx-kernels.cuh
 new file mode 100644
-index 0000000..044b328
+index 0000000..e99a490
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sx-kernels.cuh
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,153 @@
 +// Merged shared expert of qwen4exp for a few tokens: 3 kernels instead of 11.
 +//   sx_in  : q8 rows of the input and the sigmoid gate (a dot product over the row)
 +//   sx_gu  : gate and up matrix side by side, silu(gate) * up
@@ -2110,10 +3278,14 @@ index 0000000..044b328
 +    if (tid == 0) reinterpret_cast<float *>(row + (SX_NW + SX_NB)*4)[0] = 1.0f / (1.0f + expf(-s));
 +}
 +
-+// one block per hidden value: 2 warps on its gate row, 2 on its up row
++// one block per hidden value and group of tokens (hc3_group): 2 warps on its gate row, 2 on its up row
 +template <int J>
-+static __global__ void __launch_bounds__(2*SX_NB, 1) sx_gu(const uint32_t * wg, const uint32_t * wu, const uint8_t * q8, float * h, const int n_tokens) {
++static __global__ void __launch_bounds__(2*SX_NB, 1) sx_gu(const uint32_t * wg, const uint32_t * wu, const uint8_t * q8, float * h, const int n_all, const int each) {
 +    ggml_cuda_pdl_lc();
++    int first;
++    const int n_tokens = hc3_group(n_all, each, first);
++    q8 += (int64_t) first*SX_Q_BYTES;
++    h  += first*SX_F;
 +    const int row = blockIdx.x, tid = threadIdx.x, b = tid % SX_NB, k = hc3_word(b);
 +    __shared__ float sums[HC3_MAX_TOKENS][4];
 +    const uint32_t * w = (tid < SX_NB ? wg : wu) + (int64_t) row*SX_NW + k;
@@ -2149,11 +3321,18 @@ index 0000000..044b328
 +    }
 +}
 +
-+// half a warp per output value
++// half a warp per output value, blocks as in hc3_down
 +template <int J>
 +static __global__ void __launch_bounds__(SX_F, 1) sx_down(
-+        const uint32_t * w, const float * h, const uint8_t * q8, const float * add, const int64_t sa1, float * dst, const int64_t sd1, const int n_tokens) {
++        const uint32_t * w, const float * h, const uint8_t * q8, const float * add, const int64_t sa1, float * dst, const int64_t sd1,
++        const int n_all, const int each) {
 +    ggml_cuda_pdl_lc();
++    int first;
++    const int n_tokens = hc3_group(n_all, each, first);
++    h   += first*SX_F;
++    q8  += (int64_t) first*SX_Q_BYTES;
++    add += first*sa1;
++    dst += first*sd1;
 +    extern __shared__ uint8_t smem[];   // per token: SX_FW words of q8, then SX_FB scales
 +    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32, b = tid % SX_FB, i0 = blockIdx.x*(SX_F/SX_FB) + tid/SX_FB, k = hc3_word(b);
 +    constexpr int stride = (SX_FW + SX_FB)*4;
@@ -2206,10 +3385,10 @@ index 0000000..044b328
 +}
 diff --git a/ggml/src/ggml-cuda/sx.cu b/ggml/src/ggml-cuda/sx.cu
 new file mode 100644
-index 0000000..08526f8
+index 0000000..2a88cd4
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sx.cu
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,105 @@
 +#include "sx.cuh"
 +#include "hc3.cuh"
 +
@@ -2303,13 +3482,15 @@ index 0000000..08526f8
 +    } else {
 +        ggml_cuda_kernel_launch(sx_in<float>, p_in, (const float *) x->data, s(x->nb[1]), (const float *) ws->data, q8.get());
 +    }
-+    const auto gu = t == 1 ? sx_gu<1> : t == 2 ? sx_gu<2> : t <= 4 ? sx_gu<4> : sx_gu<8>;
-+    ggml_cuda_kernel_launch(gu, ggml_cuda_kernel_launch_params(dim3(SX_F, 1, 1), dim3(2*SX_NB, 1, 1), 0, stream),
-+            (const uint32_t *) wg->data, (const uint32_t *) wu->data, (const uint8_t *) q8.get(), h.get(), t);
-+    const auto dn = t == 1 ? sx_down<1> : t == 2 ? sx_down<2> : t <= 4 ? sx_down<4> : sx_down<8>;
-+    ggml_cuda_kernel_launch(dn, ggml_cuda_kernel_launch_params(dim3(SX_N/(SX_F/SX_FB), 1, 1), dim3(SX_F, 1, 1), t*(SX_FW + SX_FB)*4, stream),
++    const hc3_split sp_gu = hc3_split_get(SX_GU, t);
++    const auto gu = sp_gu.j == 1 ? sx_gu<1> : sp_gu.j == 2 ? sx_gu<2> : sp_gu.j <= 4 ? sx_gu<4> : sx_gu<8>;
++    ggml_cuda_kernel_launch(gu, ggml_cuda_kernel_launch_params(dim3(SX_F, sp_gu.groups(t), 1), dim3(2*SX_NB, 1, 1), 0, stream),
++            (const uint32_t *) wg->data, (const uint32_t *) wu->data, (const uint8_t *) q8.get(), h.get(), t, sp_gu.each);
++    const hc3_split sp_dn = hc3_split_get(SX_DOWN, t);
++    const auto dn = sp_dn.j == 1 ? sx_down<1> : sp_dn.j == 2 ? sx_down<2> : sp_dn.j <= 4 ? sx_down<4> : sx_down<8>;
++    ggml_cuda_kernel_launch(dn, ggml_cuda_kernel_launch_params(dim3(SX_N/(SX_F/SX_FB), sp_dn.groups(t), 1), dim3(SX_F, 1, 1), std::min(t, sp_dn.each)*(SX_FW + SX_FB)*4, stream),
 +            (const uint32_t *) wd->data, (const float *) h.get(), (const uint8_t *) q8.get(), (const float *) add->data, s(add->nb[1]),
-+            (float *) out->data, s(out->nb[1]), t);
++            (float *) out->data, s(out->nb[1]), t, sp_dn.each);
 +
 +    return n_ops - 1;
 +}
@@ -2326,6 +3507,19 @@ index 0000000..8f8be21
 +// The shared expert of qwen4exp and the sum with the routed experts in 3 kernels:
 +// MUL_MAT (gate), MUL_MAT (up), GLU, MUL_MAT (down), MUL_MAT (scalar gate), SIGMOID, MUL, ADD. Returns the number of nodes to skip, 0: no match.
 +int ggml_cuda_try_fuse_sx(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i);
+diff --git a/ggml/src/ggml.c b/ggml/src/ggml.c
+index 7108389..f5007a3 100644
+--- a/ggml/src/ggml.c
++++ b/ggml/src/ggml.c
+@@ -3539,7 +3539,7 @@ struct ggml_tensor * ggml_mul_mat_ext(
+ void ggml_mul_mat_set_hint(
+         struct ggml_tensor * a,
+         enum ggml_op_hint    hint) {
+-    GGML_ASSERT(a->op == GGML_OP_MUL_MAT);
++    GGML_ASSERT(a->op == GGML_OP_MUL_MAT || a->op == GGML_OP_MUL_MAT_ID);
+ 
+     const int32_t hint_i32 = (int32_t) hint;
+ 
 diff --git a/src/llama-adapter.cpp b/src/llama-adapter.cpp
 index 34651d6..253be67 100644
 --- a/src/llama-adapter.cpp
@@ -2575,10 +3769,44 @@ index 196b0a6..f6997f3 100644
      LLM_TENSOR_PLE_VALUE,      // qwen4exp
      LLM_TENSOR_PLE_NORM_KEY,   // qwen4exp
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 89af142..5a2f57f 100644
+index 89af142..f629cbc 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -177,6 +177,8 @@ llama_context::llama_context(
+@@ -1,6 +1,7 @@
+ #include "llama-context.h"
+ 
+ #include "ggml.h"
++#include "ggml-sample-rows.h"
+ #include "llama-arch.h"
+ #include "llama-graph.h"
+ #include "llama-impl.h"
+@@ -168,6 +169,25 @@ static const llm_fused_op_probe llm_fused_op_conv_2d_dw_probe = {
+     /*.n_tokens_per_seq =*/ 1,
+ };
+ 
++// whether the device of the output layer can choose the words of all rows in one step. LLAMA_SAMPLE_ROWS=0: a chain of nodes per output
++static bool sample_rows_supported(const llama_model & model) {
++    const char * env = getenv("LLAMA_SAMPLE_ROWS");
++    if (env != nullptr && atoi(env) == 0) {
++        return false;
++    }
++    auto * dev = model.dev_output();
++    if (dev == nullptr) {
++        return false;
++    }
++    ggml_context_ptr ctx { ggml_init({ 8*ggml_tensor_overhead(), nullptr, true }) };
++    ggml_tensor * args[] = {
++        ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, model.vocab.n_tokens(), 1),
++        ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I32, GGML_SAMPLE_ROWS_N_IN, 1),
++    };
++    return ggml_backend_dev_supports_op(dev, ggml_custom_4d(ctx.get(), GGML_TYPE_I32, GGML_SAMPLE_ROWS_N_OUT, 1, 1, 1, args, 2, nullptr, 1,
++        const_cast<char *>("ggml_internal_sample_rows")));
++}
++
+ llama_context::llama_context(
+         const llama_model & model,
+               llama_context_params params) :
+@@ -177,6 +197,8 @@ llama_context::llama_context(
      // MTP uses the embd input for the hidden state
      balloc(std::make_unique<llama_batch_allocr>(model.hparams.n_pos_per_embd(),
                  llm_arch_supports_mixed_batch(model.arch) && params.ctx_type == LLAMA_CONTEXT_TYPE_DEFAULT)) {
@@ -2587,7 +3815,16 @@ index 89af142..5a2f57f 100644
      // TODO warning when creating llama_context with awkward ctx size that is not a power of 2,
      //     may need to be backend-dependent
      LLAMA_LOG_INFO("%s: constructing llama_context\n", __func__);
-@@ -858,6 +860,9 @@ void llama_context::sched_new(const sched_params & params) {
+@@ -373,6 +395,8 @@ llama_context::llama_context(
+     cparams.n_outputs_max_per_seq = params.n_outputs_max_per_seq == 0 ?
+             cparams.n_outputs_max : std::min(params.n_outputs_max_per_seq, cparams.n_outputs_max);
+ 
++    cparams.sample_rows = sample_rows_supported(model);
++
+     // Initialize backend samplers here so they are part of the sampling graph
+     // before the reserve passes run later in this function. This avoids a later
+     // re-reserve when graph nodes change.
+@@ -858,6 +882,9 @@ void llama_context::sched_new(const sched_params & params) {
      // neither is replaced (only a pipeline parallelism fallback replaces a scheduler, and both run without it)
      GGML_ASSERT(!sched || (ctx_children.empty() && !sched_child));
  
@@ -2597,7 +3834,7 @@ index 89af142..5a2f57f 100644
      ggml_backend_sched_t sched_next = parent != nullptr
          ? ggml_backend_sched_new_child(parent->sched.get(),
                  backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload)
-@@ -989,6 +994,8 @@ void llama_context::sched_sync_family() {
+@@ -989,6 +1016,8 @@ void llama_context::sched_sync_family() {
  }
  
  void llama_context::sched_reserve() {
@@ -2606,7 +3843,7 @@ index 89af142..5a2f57f 100644
      // the contexts that share the compute buffers must be done with them, before this context uses or grows them
      sched_sync_family();
  
-@@ -1011,6 +1018,7 @@ void llama_context::sched_reserve() {
+@@ -1011,6 +1040,7 @@ void llama_context::sched_reserve() {
  
      LLAMA_LOG_DEBUG("%s: max_nodes = %zu\n", __func__, max_nodes);
  
@@ -2614,7 +3851,7 @@ index 89af142..5a2f57f 100644
      gf_res_prev_active = nullptr;
  
      gf_res_reserve->set_max_nodes(max_nodes);
-@@ -1201,7 +1209,9 @@ void llama_context::synchronize() {
+@@ -1201,7 +1231,9 @@ void llama_context::synchronize() {
          return;
      }
  
@@ -2624,7 +3861,7 @@ index 89af142..5a2f57f 100644
  
      // FIXME: if multiple single tokens are evaluated without a synchronization,
      // the stats will be added to the prompt evaluation stats
-@@ -1279,6 +1289,8 @@ bool llama_context::memory_update(bool optimize) {
+@@ -1279,6 +1311,8 @@ bool llama_context::memory_update(bool optimize) {
          return false;
      }
  
@@ -2633,7 +3870,7 @@ index 89af142..5a2f57f 100644
      {
          const auto mctx = memory->init_update(this, optimize);
          switch (mctx->get_status()) {
-@@ -1305,6 +1317,7 @@ bool llama_context::memory_update(bool optimize) {
+@@ -1305,6 +1339,7 @@ bool llama_context::memory_update(bool optimize) {
              res->reset();
          }
          gf_res_prev_active = nullptr;
@@ -2641,7 +3878,91 @@ index 89af142..5a2f57f 100644
  
          // the memory update graphs use the compute buffer without the MoE cache banks
          if (moe_cache) {
-@@ -2003,11 +2016,53 @@ bool llama_context::get_causal_attn() const {
+@@ -1519,6 +1554,13 @@ float * llama_context::get_embeddings_layer_inp(uint32_t lid) {
+     return embd_layer_inp[lid].data;
+ }
+ 
++const int32_t * llama_context::sampled_rows_get(int64_t row) const {
++    if (row < 0 || (size_t) row >= sampling.rows_at.size() || sampling.rows_at[row] < 0) {
++        return nullptr;
++    }
++    return sampling.rows.data + (size_t) sampling.rows_at[row]*GGML_SAMPLE_ROWS_N_OUT;
++}
++
+ llama_token llama_context::get_sampled_token_ith(int32_t idx) {
+     output_reorder();
+ 
+@@ -1529,6 +1571,9 @@ llama_token llama_context::get_sampled_token_ith(int32_t idx) {
+     try {
+         const int64_t row = output_resolve_row(idx);
+         GGML_ASSERT(row < (int64_t) sampling.sampled.size);
++        if (const int32_t * r = sampled_rows_get(row)) {
++            return r[0];
++        }
+         return sampling.sampled.data[row];
+     } catch (const std::exception & err) {
+         LLAMA_LOG_ERROR("%s: invalid backend sampled token id %d, reason: %s\n", __func__, idx, err.what());
+@@ -1545,6 +1590,9 @@ float * llama_context::get_sampled_probs_ith(int32_t idx) {
+ 
+     try {
+         const int64_t row = output_resolve_row(idx);
++        if (const int32_t * r = sampled_rows_get(row)) {
++            return (float *) (r + GGML_SAMPLE_ROWS_PROBS);
++        }
+         if ((size_t) row >= sampling.probs_count.size() || sampling.probs_count[row] == 0) {
+             return nullptr;
+         }
+@@ -1564,6 +1612,9 @@ float * llama_context::get_sampled_logits_ith(int32_t idx) {
+ 
+     try {
+         const int64_t row = output_resolve_row(idx);
++        if (const int32_t * r = sampled_rows_get(row)) {
++            return (float *) (r + GGML_SAMPLE_ROWS_LOGITS);
++        }
+         if ((size_t) row >= sampling.logits_count.size() || sampling.logits_count[row] == 0) {
+             return nullptr;
+         }
+@@ -1579,6 +1630,9 @@ const llama_token * llama_context::get_sampled_candidates_ith(int32_t idx) {
+ 
+     try {
+         const int64_t row = output_resolve_row(idx);
++        if (const int32_t * r = sampled_rows_get(row)) {
++            return r + GGML_SAMPLE_ROWS_IDS;
++        }
+         if (sampling.candidates.has_data() &&
+             (size_t) row < sampling.candidates_count.size() &&
+             sampling.candidates_count[row] > 0) {
+@@ -1601,6 +1655,9 @@ size_t llama_context::get_sampled_candidates_count(int32_t idx) {
+ 
+     try {
+         const int64_t row = output_resolve_row(idx);
++        if (const int32_t * r = sampled_rows_get(row)) {
++            return r[1];
++        }
+         if ((size_t) row >= sampling.candidates_count.size()) {
+             return 0;
+         }
+@@ -1620,6 +1677,9 @@ size_t llama_context::get_sampled_logits_count(int32_t idx) {
+ 
+     try {
+         const int64_t row = output_resolve_row(idx);
++        if (const int32_t * r = sampled_rows_get(row)) {
++            return r[1];
++        }
+         if ((size_t) row >= sampling.logits_count.size()) {
+             return 0;
+         }
+@@ -1639,6 +1699,9 @@ size_t llama_context::get_sampled_probs_count(int32_t idx) {
+ 
+     try {
+         const int64_t row = output_resolve_row(idx);
++        if (const int32_t * r = sampled_rows_get(row)) {
++            return r[1];
++        }
+         if ((size_t) row >= sampling.probs_count.size()) {
+             return 0;
+         }
+@@ -2003,11 +2066,53 @@ bool llama_context::get_causal_attn() const {
      return cparams.causal_attn;
  }
  
@@ -2696,7 +4017,7 @@ index 89af142..5a2f57f 100644
      LLAMA_LOG_DEBUG("%s: seq_id = %d, sampler = %p\n", __func__, (int) seq_id, (void *) sampler);
  
      if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
-@@ -2020,6 +2075,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
+@@ -2020,6 +2125,7 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
              sched_need_reserve = true;
          }
          sampling.samplers.erase(seq_id);
@@ -2704,12 +4025,16 @@ index 89af142..5a2f57f 100644
          return false;
      }
  
-@@ -2034,7 +2090,15 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
+@@ -2034,7 +2140,19 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
  
          sampler->iface->backend_init(sampler, buft, cparams.n_outputs_max_per_seq);
  
 +        const auto cur = sampling.samplers.find(seq_id);
-+        if (keep && !sched_need_reserve && cur != sampling.samplers.end() && llama_sampler_backend_same_graph(cur->second, sampler)) {
++        // the one-step operation takes the parameters of the chain as data
++        llama_sampler_rows_params p;
++        const bool in_rows = cparams.sample_rows && llama_sampler_backend_rows_params(sampler, p);
++        if (keep && !sched_need_reserve && cur != sampling.samplers.end() &&
++                (in_rows ? llama_sampler_backend_rows_params(cur->second, p) : llama_sampler_backend_same_graph(cur->second, sampler))) {
 +            sampler_replace(seq_id, sampler);
 +            sampling.idle.erase(seq_id);
 +            return true;
@@ -2720,7 +4045,7 @@ index 89af142..5a2f57f 100644
  
          sched_need_reserve = true;
  
-@@ -2049,11 +2113,13 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
+@@ -2049,11 +2167,13 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
          }
  
          sampling.samplers.erase(seq_id);
@@ -2734,7 +4059,7 @@ index 89af142..5a2f57f 100644
  
      sched_need_reserve = true;
  
-@@ -2119,6 +2185,76 @@ bool llama_context::set_adapter_cvec(
+@@ -2119,6 +2239,76 @@ bool llama_context::set_adapter_cvec(
      return res;
  }
  
@@ -2811,7 +4136,7 @@ index 89af142..5a2f57f 100644
  llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
      if (mctx && !mctx->apply()) {
          LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
-@@ -2126,6 +2262,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2126,6 +2316,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          return nullptr;
      }
  
@@ -2824,7 +4149,7 @@ index 89af142..5a2f57f 100644
      auto * res = get_gf_res_prev();
      auto * gf  = res->get_gf();
  
-@@ -2138,7 +2280,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2138,7 +2334,9 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
  
          n_reused++;
@@ -2834,7 +4159,7 @@ index 89af142..5a2f57f 100644
          gf_res_prev_active = nullptr;
          res->reset();
  
-@@ -2162,6 +2306,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2162,6 +2360,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -2843,7 +4168,7 @@ index 89af142..5a2f57f 100644
          if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
              LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
              // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
-@@ -2173,6 +2319,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2173,6 +2373,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          }
  
          gf_res_prev_active = res;
@@ -2851,7 +4176,7 @@ index 89af142..5a2f57f 100644
      }
  
      // set the input data for the input tensors
-@@ -2189,6 +2336,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2189,6 +2390,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
      }
  
@@ -2860,7 +4185,7 @@ index 89af142..5a2f57f 100644
      const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
-@@ -2196,6 +2345,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2196,6 +2399,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          return nullptr;
      }
  
@@ -2869,7 +4194,7 @@ index 89af142..5a2f57f 100644
      ret = GGML_STATUS_SUCCESS;
  
      return res;
-@@ -2207,6 +2358,10 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
+@@ -2207,6 +2412,10 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
          return -1;
      }
  
@@ -2880,7 +4205,7 @@ index 89af142..5a2f57f 100644
      const auto & hparams = model.hparams;
  
      if (batch_inp.n_embd > 0 && batch_inp.n_embd != hparams.n_embd_inp_enc()) {
-@@ -2480,6 +2635,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2480,6 +2689,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          return -1;
      }
  
@@ -2889,7 +4214,7 @@ index 89af142..5a2f57f 100644
      if (batch_inp.n_embd > 0 && batch_inp.n_embd != batch_inp.n_embd_inp) {
          LLAMA_LOG_ERROR("%s: embd row width %zu does not match the decoder input %zu\n",
                  __func__, batch_inp.n_embd, batch_inp.n_embd_inp);
-@@ -2507,6 +2664,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2507,6 +2718,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      const bool output_all   = cparams.embeddings;
      // non-causal attention needs the whole sequence in one ubatch
      const bool embd_all     = output_all || !cparams.causal_attn;
@@ -2908,7 +4233,7 @@ index 89af142..5a2f57f 100644
      const bool has_samplers = !sampling.samplers.empty();
  
      const uint32_t n_seq_max = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
-@@ -2602,8 +2771,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2602,8 +2825,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      output_swaps.clear();
      embd_batch_idxs.clear();
  
@@ -2921,7 +4246,7 @@ index 89af142..5a2f57f 100644
      bool did_optimize = false;
  
      // handle any pending shifts/copies
-@@ -2665,6 +2838,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2665,6 +2892,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          llama_sampler_backend_begin(entry.second);
      }
  
@@ -2930,7 +4255,29 @@ index 89af142..5a2f57f 100644
      int64_t n_outputs_prev = 0;
      int64_t n_tokens_prev  = 0;
  
-@@ -2970,6 +3145,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2887,6 +3116,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+             copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
+             copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
+             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
++
++            // the one-step results: one copy for all rows. The chains in use come first and are at most as many as the rows
++            if (auto * t = res->t_sampled_rows) {
++                int32_t n_used = 0;
++                for (size_t i = 0; i < res->sampled_rows_chain.size(); ++i) {
++                    const int32_t c = res->sampled_rows_chain[i];
++                    sampling.rows_at.at(n_outputs_prev + i) = c < 0 ? -1 : (int32_t) n_outputs_prev + c;
++                    n_used = std::max(n_used, c + 1);
++                }
++                if (n_used > 0) {
++                    GGML_ASSERT((size_t) (n_outputs_prev + n_used)*GGML_SAMPLE_ROWS_N_OUT <= sampling.rows.size);
++                    ggml_backend_tensor_get_async(ggml_backend_sched_get_tensor_backend(sched.get(), t), t,
++                        sampling.rows.data + n_outputs_prev*GGML_SAMPLE_ROWS_N_OUT, 0, n_used*t->nb[1]);
++                }
++            }
+         }
+ 
+         n_outputs_prev += n_outputs;
+@@ -2970,6 +3214,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      // wait for the computation to finish (automatically done when obtaining the model output)
      //synchronize();
  
@@ -2939,7 +4286,62 @@ index 89af142..5a2f57f 100644
      return 0;
  }
  
-@@ -3368,6 +3545,7 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -3023,7 +3269,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+     const bool has_sampling = !sampling.samplers.empty();
+     if (has_sampling) {
+         backend_float_count = 2 * n_vocab * n_outputs_max;      // logits + probs
+-        backend_token_count = (1 + n_vocab) * n_outputs_max;    // sampled + candidates
++        backend_token_count = (1 + n_vocab + GGML_SAMPLE_ROWS_N_OUT) * n_outputs_max;    // sampled + candidates + one-step results
+     }
+ 
+     if (output_ids.empty()) {
+@@ -3107,6 +3353,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+         sampling.candidates = {(llama_token *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
+         offset += sampling.candidates.size * sizeof(llama_token);
+ 
++        sampling.rows = {(int32_t *) (base + offset), (size_t)(GGML_SAMPLE_ROWS_N_OUT*n_outputs_max)};
++        offset += sampling.rows.size * sizeof(int32_t);
++        sampling.rows_at.assign(n_outputs_max, -1);
++
+         // The count vectors keep track of the actual number of logits/probs/candidates
+         // copied from the backend for each output row.
+ 
+@@ -3124,6 +3374,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+         sampling.probs      = {nullptr, 0};
+         sampling.sampled    = {nullptr, 0};
+         sampling.candidates = {nullptr, 0};
++        sampling.rows       = {nullptr, 0};
++        sampling.rows_at.clear();
+ 
+         sampling.logits_count.clear();
+         sampling.probs_count.clear();
+@@ -3213,15 +3465,22 @@ void llama_context::output_reorder() {
+             assert(sampling.probs_count.size() > 0);
+             assert(sampling.candidates_count.size() > 0);
+ 
+-            for (uint64_t k = 0; k < n_vocab; ++k) {
++            std::swap(sampling.rows_at[i0], sampling.rows_at[i1]);
++
++            // only the entries in use, a row of the one-step operation has none here
++            const uint64_t n_l = std::max(sampling.logits_count[i0],     sampling.logits_count[i1]);
++            const uint64_t n_p = std::max(sampling.probs_count[i0],      sampling.probs_count[i1]);
++            const uint64_t n_c = std::max(sampling.candidates_count[i0], sampling.candidates_count[i1]);
++
++            for (uint64_t k = 0; k < n_l; ++k) {
+                 std::swap(sampling.logits.data[i0*n_vocab + k], sampling.logits.data[i1*n_vocab + k]);
+             }
+ 
+-            for (uint64_t k = 0; k < n_vocab; ++k) {
++            for (uint64_t k = 0; k < n_p; ++k) {
+                 std::swap(sampling.probs.data[i0*n_vocab + k], sampling.probs.data[i1*n_vocab + k]);
+             }
+ 
+-            for (uint64_t k = 0; k < n_vocab; ++k) {
++            for (uint64_t k = 0; k < n_c; ++k) {
+                 std::swap(sampling.candidates.data[i0*n_vocab + k], sampling.candidates.data[i1*n_vocab + k]);
+             }
+ 
+@@ -3368,6 +3627,7 @@ ggml_cgraph * llama_context::graph_reserve(
          LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
      }
  
@@ -2947,7 +4349,7 @@ index 89af142..5a2f57f 100644
      ggml_backend_sched_reset(sched.get());
  
      // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
-@@ -4767,6 +4945,7 @@ void llama_context::opt_epoch_iter(
+@@ -4767,6 +5027,7 @@ void llama_context::opt_epoch_iter(
                  break;
              }
  
@@ -2955,7 +4357,7 @@ index 89af142..5a2f57f 100644
              auto * res = get_gf_res_prev();
  
              const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
-@@ -5196,11 +5375,17 @@ bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {
+@@ -5196,11 +5457,17 @@ bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {
  }
  
  bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, float * out) {
@@ -2976,7 +4378,7 @@ index 89af142..5a2f57f 100644
  
  bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 3a6bb23..26e50ec 100644
+index 3a6bb23..755691b 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -1,6 +1,7 @@
@@ -2987,7 +4389,17 @@ index 3a6bb23..26e50ec 100644
  #include "llama-ext.h"
  #include "llama-cparams.h"
  #include "llama-graph.h"
-@@ -299,6 +300,12 @@ public:
+@@ -111,6 +112,9 @@ struct llama_context {
+     const llama_token * get_sampled_candidates_ith(int32_t idx);
+     size_t get_sampled_candidates_count(int32_t idx);
+ 
++    // the result of the one-step operation for an output row, nullptr: the row has none
++    const int32_t * sampled_rows_get(int64_t row) const;
++
+     bool get_causal_attn() const;
+ 
+     void attach_threadpool(
+@@ -299,6 +303,12 @@ public:
  
      bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
  
@@ -3000,7 +4412,7 @@ index 3a6bb23..26e50ec 100644
  private:
      llm_graph_result * get_gf_res_prev();
  
-@@ -392,6 +399,11 @@ private:
+@@ -392,11 +402,20 @@ private:
          // !samplers.empty() to check if any samplers are active
          std::map<llama_seq_id, llama_sampler *> samplers;
  
@@ -3012,7 +4424,16 @@ index 3a6bb23..26e50ec 100644
          buffer_view<float>       logits     = {nullptr, 0};
          buffer_view<llama_token> sampled    = {nullptr, 0};
          buffer_view<float>       probs      = {nullptr, 0};
-@@ -493,6 +505,30 @@ private:
+         buffer_view<llama_token> candidates = {nullptr, 0};
+ 
++        // results of the one-step operation for all rows, GGML_SAMPLE_ROWS_N_OUT values each, and the one of each output row, -1: none
++        buffer_view<int32_t> rows = {nullptr, 0};
++        std::vector<int32_t> rows_at;
++
+         std::vector<uint32_t> logits_count;
+         std::vector<uint32_t> probs_count;
+         std::vector<uint32_t> candidates_count;
+@@ -493,6 +512,30 @@ private:
  
      llm_graph_result * gf_res_prev_active = nullptr;
  
@@ -3043,11 +4464,99 @@ index 3a6bb23..26e50ec 100644
      // host buffer for the model output (logits and embeddings)
      ggml_backend_buffer_ptr buf_output;
  
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+index 1f7725c..fb68c57 100644
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -51,6 +51,7 @@ struct llama_cparams {
+     bool auto_fcdw;
+     bool fused_kv_rows;      // flash attention over K/V row lists (ggml_flash_attn_ext_rows): per-sequence cells of a unified cache, k-pool selections
+     bool auto_fkvr;
++    bool sample_rows;        // choose the words of all rows in one step (ggml-sample-rows.h) instead of a chain of nodes per output
+     bool no_perf;
+     bool op_offload;
+     bool kv_unified;
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 0605fad..5856d5b 100644
+index 0605fad..53c4092 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -1586,12 +1586,26 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
+@@ -6,6 +6,7 @@
+ #include "llama-batch.h"
+ #include "llama-cparams.h"
+ #include "llama-sampler.h"
++#include "ggml-sample-rows.h"
+ 
+ #include "llama-kv-cache.h"
+ #include "llama-kv-cache-iswa.h"
+@@ -1568,7 +1569,59 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
+     return res;
+ }
+ 
++std::vector<std::pair<uint32_t, llama_seq_id>> llm_graph_input_sampling::rows_of(
++        const llama_ubatch & ubatch, const std::set<llama_seq_id> & rows, uint32_t n_max_per_seq) {
++    std::vector<std::pair<uint32_t, llama_seq_id>> res;
++    std::map<llama_seq_id, uint32_t> n_seq;
++    uint32_t row = 0;
++    for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
++        if (ubatch.output[i]) {
++            const llama_seq_id seq_id = ubatch.seq_id[i][0];
++            if (rows.count(seq_id) > 0 && n_seq[seq_id]++ < n_max_per_seq) {
++                res.emplace_back(row, seq_id);
++            }
++            row++;
++        }
++    }
++    return res;
++}
++
+ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
++    if (rows_inp != nullptr && rows_inp->buffer != nullptr) {
++        const uint32_t n_chains  = rows_inp->ne[1];
++        const uint32_t n_per_seq = n_chains/rows.size();
++
++        std::vector<int32_t> data(GGML_SAMPLE_ROWS_N_IN*n_chains, 0);
++        for (uint32_t c = 0; c < n_chains; c++) {
++            data[c*GGML_SAMPLE_ROWS_N_IN] = -1;
++        }
++
++        std::map<llama_seq_id, std::pair<uint32_t, std::vector<float>>> draws; // used so far, numbers
++        uint32_t c = 0;
++        for (const auto & [row, seq_id] : rows_of(*ubatch, rows, n_per_seq)) {
++            auto * sampler = samplers.at(seq_id);
++
++            const auto it = draws.find(seq_id);
++            if (it == draws.end()) {
++                // as many as a chain per output takes, whatever the number of outputs is
++                llama_sampler_backend_rows_draw(sampler, n_per_seq, draws[seq_id].second);
++            }
++            auto & [n_used, u] = draws[seq_id];
++
++            llama_sampler_rows_params p;
++            GGML_ASSERT(llama_sampler_backend_rows_params(sampler, p));
++
++            int32_t * col = data.data() + GGML_SAMPLE_ROWS_N_IN*c++;
++            col[0] = (int32_t) row;
++            col[1] = p.k;
++            memcpy(col + 2, &p.top_p,     sizeof(float));
++            memcpy(col + 3, &p.log_min_p, sizeof(float));
++            memcpy(col + 4, &p.inv_temp,  sizeof(float));
++            memcpy(col + 5, &u[n_used++], sizeof(float));
++        }
++        ggml_backend_tensor_set(rows_inp, data.data(), 0, ggml_nbytes(rows_inp));
++    }
++
+     // set the inputs only for the active samplers in the current ubatch
+     std::unordered_set<llama_seq_id> active_samplers;
+     for (uint32_t i = 0; i < ubatch->n_tokens; i++) {
+@@ -1579,19 +1632,33 @@ void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
+     }
+ 
+     for (auto seq_id : active_samplers) {
+-        if (samplers.find(seq_id) == samplers.end()) {
++        if (samplers.find(seq_id) == samplers.end() || rows.count(seq_id) > 0) {
+             continue;
+         }
+ 
          auto & sampler = samplers[seq_id];
  
          if (sampler->iface->backend_set_input) {
@@ -3074,7 +4583,26 @@ index 0605fad..5856d5b 100644
      if (samplers.size() != params.samplers.size()) {
          return false;
      }
-@@ -1738,6 +1752,22 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
+@@ -1641,6 +1708,8 @@ void llm_graph_result::reset() {
+     t_sampled_logits.clear();
+     t_candidates.clear();
+     t_sampling_all.clear();
++    t_sampled_rows = nullptr;
++    sampled_rows_chain.clear();
+     t_moe_ids.clear();
+ 
+     params = {};
+@@ -1698,6 +1767,9 @@ void llm_graph_result::set_outputs(const llm_graph_params & params) {
+             }
+         }
+     }
++    if (t_sampled_rows != nullptr) {
++        ggml_set_output(t_sampled_rows);
++    }
+     // the chains are read on the host after compute, so keep every one alive
+     for (auto * tensor : t_sampling_all) {
+         if (tensor != nullptr) {
+@@ -1738,6 +1810,22 @@ bool llm_graph_result::can_reuse(const llm_graph_params & params) {
      return res;
  }
  
@@ -3097,7 +4625,18 @@ index 0605fad..5856d5b 100644
  llm_graph_input_i * llm_graph_result::add_input(llm_graph_input_ptr input) {
      inputs.emplace_back(std::move(input));
      return inputs.back().get();
-@@ -4855,6 +4885,7 @@ void llm_graph_context::build_sampling() const {
+@@ -2016,6 +2104,10 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+ 
+     set_prec_mm_id(res, w);
+ 
++    if (ubatch.n_tokens > 1 && ubatch.n_seqs_unq == ubatch.n_tokens) {
++        ggml_mul_mat_set_hint(res, GGML_HINT_TOKEN_PER_SEQ);
++    }
++
+     if (slots != nullptr && cached) {
+         moe_cache->set_matmul_backend(*this, res, w, il);
+     }
+@@ -4855,6 +4947,7 @@ void llm_graph_context::build_sampling() const {
      outs[0] = res->t_logits;
  
      auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
@@ -3105,7 +4644,61 @@ index 0605fad..5856d5b 100644
      res->add_input(std::move(inp_sampling));
  
      std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
-@@ -4947,6 +4978,8 @@ void llm_graph_context::build_sampling() const {
+@@ -4873,8 +4966,41 @@ void llm_graph_context::build_sampling() const {
+     // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
+     GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
+ 
++    if (cparams.sample_rows) {
++        llama_sampler_rows_params p;
++        for (const auto & [seq_id, sampler] : samplers) {
++            if (llama_sampler_backend_rows_params(sampler, p)) {
++                inp_sampling_ptr->rows.insert(seq_id);
++            }
++        }
++    }
++    const auto & in_rows = inp_sampling_ptr->rows;
++
++    // the usual chains in one step. The number of chains does not depend on the outputs of the ubatch, so the graph keeps its topology
++    if (!in_rows.empty()) {
++        const int64_t n_chains = (int64_t) in_rows.size()*cparams.n_outputs_max_per_seq;
++
++        ggml_tensor * inp = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, GGML_SAMPLE_ROWS_N_IN, n_chains);
++        ggml_set_name(inp, "sample_rows_inp");
++        ggml_set_input(inp);
++        inp_sampling_ptr->rows_inp = inp;
++
++        ggml_tensor * args[] = { res->t_logits, inp };
++        res->t_sampled_rows = ggml_custom_4d(ctx0, GGML_TYPE_I32, GGML_SAMPLE_ROWS_N_OUT, n_chains, 1, 1, args, 2, nullptr, 1,
++            const_cast<char *>("ggml_internal_sample_rows"));
++        ggml_set_name(res->t_sampled_rows, "sample_rows");
++        ggml_build_forward_expand(gf, res->t_sampled_rows);
++
++        res->sampled_rows_chain.assign(n_rows, -1);
++        int32_t c = 0;
++        for (const auto & [row, seq_id] : llm_graph_input_sampling::rows_of(ubatch, in_rows, cparams.n_outputs_max_per_seq)) {
++            GGML_UNUSED(seq_id);
++            res->sampled_rows_chain[row] = c++;
++        }
++    }
++
+     // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
+-    ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);
++    ggml_tensor * logits_t = in_rows.size() < samplers.size() ? ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0) : nullptr;
+ 
+     for (const auto & entry : samplers) {
+         if (entry.second->iface->backend_reset) {
+@@ -4887,6 +5013,10 @@ void llm_graph_context::build_sampling() const {
+     // every sampler builds n_outputs_max_per_seq chains, like the reserve, so the graph keeps its topology
+     // whatever rows the ubatch outputs: a chain without a row works on the first row and is not selected
+     for (const auto & [seq_id, sampler] : samplers) {
++        if (in_rows.count(seq_id) > 0) {
++            continue;
++        }
++
+         const auto it = sampling_rows.find(seq_id);
+         const auto & rows = it != sampling_rows.end() ? it->second : no_rows;
+ 
+@@ -4947,6 +5077,8 @@ void llm_graph_context::build_sampling() const {
          }
      }
  
@@ -3115,10 +4708,10 @@ index 0605fad..5856d5b 100644
      /*
      for (const auto & [seq_id, sampler] : samplers) {
 diff --git a/src/llama-graph.h b/src/llama-graph.h
-index 5722268..7d91c1e 100644
+index 5722268..1880809 100644
 --- a/src/llama-graph.h
 +++ b/src/llama-graph.h
-@@ -869,7 +869,14 @@ public:
+@@ -869,7 +869,21 @@ public:
      void set_input(const llama_ubatch * ubatch) override;
      bool can_reuse(const llm_graph_params & params) override;
  
@@ -3127,13 +4720,20 @@ index 5722268..7d91c1e 100644
 +
      std::map<llama_seq_id, llama_sampler *> samplers;
 +
++    // the chains of the sequences in rows are done by one node, see llama_sampler_backend_rows_params
++    // chain c of the node is output row_of[c] of the ubatch, the outputs of a sequence follow each other
++    std::set<llama_seq_id> rows;
++    ggml_tensor * rows_inp = nullptr; // I32 [GGML_SAMPLE_ROWS_N_IN, n_chains]
++
++    static std::vector<std::pair<uint32_t, llama_seq_id>> rows_of(const llama_ubatch & ubatch, const std::set<llama_seq_id> & rows, uint32_t n_max_per_seq);
++
 +    // the input tensors of the samplers in this graph
 +    std::map<llama_seq_id, std::vector<std::vector<ggml_tensor *>>> inputs;
 +    bool inputs_known = true;
  };
  
  //
-@@ -1055,6 +1062,9 @@ public:
+@@ -1055,6 +1069,9 @@ public:
      // return true if the graph was updated and can be reused
      bool can_reuse(const llm_graph_params & params);
  
@@ -3143,6 +4743,191 @@ index 5722268..7d91c1e 100644
      llm_graph_input_i * add_input(llm_graph_input_ptr input);
  
      void add_fused_node(llm_graph_fused_node result);
+@@ -1085,6 +1102,10 @@ public:
+ 
+     std::vector<ggml_tensor *> t_sampling_all;
+ 
++    // the results of the node that does the chains of several rows, and the chain of each output row, -1: none
++    ggml_tensor * t_sampled_rows = nullptr;
++    std::vector<int32_t> sampled_rows_chain;
++
+     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
+     std::vector<ggml_tensor *> t_moe_ids;
+ 
+diff --git a/src/llama-impl.cpp b/src/llama-impl.cpp
+index 9c39c92..280f5ba 100644
+--- a/src/llama-impl.cpp
++++ b/src/llama-impl.cpp
+@@ -88,6 +88,14 @@ void llama_log_callback_default(ggml_log_level level, const char * text, void *
+     fflush(stderr);
+ }
+ 
++uint32_t llama_pad_size(uint32_t n, uint32_t base, bool coarse) {
++    uint32_t step = base;
++    while (coarse && step < 16*base && step < n/4) {
++        step *= 2;
++    }
++    return std::max(base, (n + step - 1)/step*step);
++}
++
+ void replace_all(std::string & s, const std::string & search, const std::string & replace) {
+     if (search.empty()) {
+         return;
+diff --git a/src/llama-impl.h b/src/llama-impl.h
+index 927657b..872fd48 100644
+--- a/src/llama-impl.h
++++ b/src/llama-impl.h
+@@ -96,6 +96,10 @@ struct buffer_view {
+     }
+ };
+ 
++// n rounded up to a multiple of base, or, with coarse, of about a quarter of n (at most 16*base).
++// A graph is built for a padded size: with many sequences the cells of a shared cache pass a multiple of base every few steps.
++uint32_t llama_pad_size(uint32_t n, uint32_t base, bool coarse);
++
+ void replace_all(std::string & s, const std::string & search, const std::string & replace);
+ 
+ // TODO: rename to llama_format ?
+diff --git a/src/llama-kv-cache.cpp b/src/llama-kv-cache.cpp
+index 129bb6d..83294c0 100644
+--- a/src/llama-kv-cache.cpp
++++ b/src/llama-kv-cache.cpp
+@@ -1313,7 +1313,7 @@ uint32_t llama_kv_cache::get_stream(llama_seq_id seq_id) const {
+     return seq_to_stream[seq_id];
+ }
+ 
+-uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
++uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo, bool coarse) const {
+     uint32_t result = 0;
+ 
+     // pad the n_kv value so that the graph remains constant across batches and can be reused
+@@ -1323,7 +1323,7 @@ uint32_t llama_kv_cache::get_n_kv(const slot_info & sinfo) const {
+     for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+         const auto & cells = v_cells[sinfo.strm[s]];
+ 
+-        result = std::max(std::min(cells.size(), std::max(n_pad, GGML_PAD(cells.used_max_p1(), n_pad))), result);
++        result = std::max(std::min(cells.size(), llama_pad_size(cells.used_max_p1(), n_pad, coarse && pad_coarse)), result);
+     }
+ 
+     return result;
+@@ -3195,7 +3195,7 @@ bool llama_kv_cache_context::apply() {
+     }
+ 
+     kv->apply_ubatch(sinfos[i_cur], ubatches[i_cur]);
+-    n_kv      = kv->get_n_kv(sinfos[i_cur]);
++    n_kv      = kv->get_n_kv(sinfos[i_cur], ubatches[i_cur].n_seqs_unq > 1);
+     n_kv_rows = kv->get_n_kv_rows(ubatches[i_cur]);
+ 
+     return true;
+diff --git a/src/llama-kv-cache.h b/src/llama-kv-cache.h
+index bf14ad6..d335ee7 100644
+--- a/src/llama-kv-cache.h
++++ b/src/llama-kv-cache.h
+@@ -192,7 +192,11 @@ public:
+     // graph_build API
+     //
+ 
+-    uint32_t get_n_kv(const slot_info & sinfo) const;
++    // coarse: take larger steps, if set_pad_coarse allows it
++    uint32_t get_n_kv(const slot_info & sinfo, bool coarse = false) const;
++
++    // for graphs that read the cells through lists (get_n_kv_rows): their cost does not depend on n_kv
++    void set_pad_coarse(bool value) { pad_coarse = value; }
+ 
+     // attention over the cells of each sequence of the ubatch instead of the whole cache (see ggml_flash_attn_ext_rows)
+     // the ubatch splits into n_slices groups of tokens with one sequence each
+@@ -304,6 +308,8 @@ private:
+     // SWA
+     const uint32_t n_swa = 0;
+ 
++    bool pad_coarse = false;
++
+     const bool is_indexer = false;
+ 
+     // env: LLAMA_ATTN_ROT_DISABLE
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+index d72eee1..6785c2c 100644
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -5,6 +5,7 @@
+ #include "llama-io.h"
+ #include "llama-model.h"
+ 
++#include <cstdlib>
+ #include <algorithm>
+ #include <cassert>
+ #include <cmath>
+@@ -16,6 +17,13 @@
+ // llama_memory_hybrid_idx
+ //
+ 
++// In a step of several sequences the padded number of cells and pools grows in larger steps, as they reach the next multiple of 256 or 64
++// every few tokens and every new size needs a new graph. LLAMA_KV_PAD_COARSE=0 turns it off.
++static bool kpool_pad_coarse() {
++    static const bool res = [] { const char * v = getenv("LLAMA_KV_PAD_COARSE"); return v == nullptr || atoi(v) != 0; }();
++    return res;
++}
++
+ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
+         const llama_model & model,
+                      bool   no_alloc,
+@@ -69,7 +77,12 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
+             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
+             kv_size, n_seq_max, n_swa, swa_type,
+             nullptr, filter_idx, nullptr, nullptr, "idx_");
+-    }()) {}
++    }()) {
++    if (mem_idx && kpool_pad_coarse()) {
++        get_mem_attn()->set_pad_coarse(true);
++        mem_idx->set_pad_coarse(true);
++    }
++}
+ 
+ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
+     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
+@@ -362,13 +375,14 @@ struct llama_memory_hybrid_idx_context::kpool_state {
+     uint32_t n_pool_ub   = 0; // pools of the ubatch's sequences, the only ones the indexer scores
+     uint32_t n_new       = 0;
+     uint32_t n_new_g     = 1; // graph size of the new pool list, stable across decode steps
++    bool     coarse      = true; // pad n_pool_ub in larger steps
+ };
+ 
+ namespace {
+ 
+ // The last padded pool is always unused.
+-uint32_t kpool_pad(uint32_t n_pool) {
+-    return std::max<uint32_t>(64u, GGML_PAD(n_pool + 1, 64u));
++uint32_t kpool_pad(uint32_t n_pool, bool coarse = false) {
++    return llama_pad_size(n_pool + 1, 64u, coarse && kpool_pad_coarse());
+ }
+ 
+ // Rank of (pos, cell) in a sequence's cells sorted by position then cell, or -1 when absent.
+@@ -766,6 +780,7 @@ void llama_memory_hybrid_idx_context::kpool_build_state(const llama_ubatch & uba
+ 
+     // the indexer scores only the pools of the ubatch's sequences
+     st.n_pool_ub = 0;
++    st.coarse    = ubatch.n_seqs_unq > 1;
+     for (uint32_t i = 0; i < ubatch.n_seqs_unq; ++i) {
+         st.n_pool_ub += (uint32_t) lay.seqs[ubatch.seq_id_unq[i]].pools.size();
+     }
+@@ -814,7 +829,7 @@ const llama_memory_hybrid_idx_context::kpool_state & llama_memory_hybrid_idx_con
+ }
+ 
+ uint32_t llama_memory_hybrid_idx_context::get_n_kpool() const {
+-    return kpool_pad(kpool_cur().n_pool_ub);
++    return kpool_pad(kpool_cur().n_pool_ub, kpool_cur().coarse);
+ }
+ 
+ uint32_t llama_memory_hybrid_idx_context::get_n_kpool_new() const {
+@@ -844,7 +859,7 @@ void llama_memory_hybrid_idx_context::set_input_kpool(ggml_tensor * pool_cells,
+ 
+     const bool by_order = mem->get_kpool_by_order();
+ 
+-    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
++    GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub, st.coarse));
+     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
+     GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+     GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
 index 74e56ef..d828f92 100644
 --- a/src/llama-model-loader.cpp
@@ -3185,10 +4970,14 @@ index 68d295d..2745e44 100644
      std::vector<std::string> decision_labels;
  
 diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
-index d8cd441..e18fd97 100644
+index d8cd441..8c293a5 100644
 --- a/src/llama-sampler.cpp
 +++ b/src/llama-sampler.cpp
-@@ -8,6 +8,7 @@
+@@ -5,9 +5,11 @@
+ #include "llama-grammar.h"
+ 
+ #include "ggml-cpp.h"
++#include "ggml-sample-rows.h"
  
  #include <array>
  #include <algorithm>
@@ -3196,7 +4985,7 @@ index d8cd441..e18fd97 100644
  #include <cassert>
  #include <cfloat>
  #include <chrono>
-@@ -768,6 +769,28 @@ static bool llama_sampler_chain_backend_init(
+@@ -768,6 +770,28 @@ static bool llama_sampler_chain_backend_init(
      auto probe = llama_sampler_backend_probe_graph(smpl, 128*1024, GGML_DEFAULT_GRAPH_SIZE, false);
      chain->n_nodes = llama_sampler_backend_probe_n_nodes(probe);
  
@@ -3225,7 +5014,7 @@ index d8cd441..e18fd97 100644
      return res;
  }
  
-@@ -893,6 +916,31 @@ uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler) {
+@@ -893,6 +917,31 @@ uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler) {
      return chain->n_nodes;
  }
  
@@ -3257,7 +5046,56 @@ index d8cd441..e18fd97 100644
  llama_token llama_sampler_sample(struct llama_sampler * smpl, struct llama_context * ctx, int32_t idx) {
      const llama_token   sampled_token  = llama_get_sampled_token_ith     (ctx, idx);
      const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
-@@ -1495,7 +1543,8 @@ static void llama_sampler_top_k_backend_apply(
+@@ -1342,11 +1391,8 @@ static void llama_sampler_dist_backend_apply(
+     data->probs = probs;
+ }
+ 
+-static void llama_sampler_dist_backend_set_input(struct llama_sampler * smpl) {
+-    auto * sctx = (llama_sampler_dist *) smpl->ctx;
+-
+-    GGML_ASSERT(!sctx->inp_uniforms.empty());
+-
++// the random numbers for the next n outputs
++static void llama_sampler_dist_draw(llama_sampler_dist * sctx, uint32_t n, float * u) {
+     // We sample in double precision and cast to float to match rnd numbers of
+     // llama_sampler_dist which uses double precision (sampling from
+     // std::uniform_real_distribution<double> and
+@@ -1356,11 +1402,8 @@ static void llama_sampler_dist_backend_set_input(struct llama_sampler * smpl) {
+ 
+     auto & rng = sctx->backend_transactional ? sctx->rng_backend : sctx->rng;
+ 
+-    for (auto * inp_uniform : sctx->inp_uniforms) {
+-        GGML_ASSERT(inp_uniform != nullptr);
+-
+-        const float rnd = dist(rng);
+-        ggml_backend_tensor_set(inp_uniform, &rnd, 0, sizeof(float));
++    for (uint32_t i = 0; i < n; ++i) {
++        u[i] = dist(rng);
+ 
+         if (sctx->backend_transactional) {
+             ++sctx->n_backend_draws_generated;
+@@ -1368,6 +1411,20 @@ static void llama_sampler_dist_backend_set_input(struct llama_sampler * smpl) {
+     }
+ }
+ 
++static void llama_sampler_dist_backend_set_input(struct llama_sampler * smpl) {
++    auto * sctx = (llama_sampler_dist *) smpl->ctx;
++
++    GGML_ASSERT(!sctx->inp_uniforms.empty());
++
++    for (auto * inp_uniform : sctx->inp_uniforms) {
++        GGML_ASSERT(inp_uniform != nullptr);
++
++        float rnd;
++        llama_sampler_dist_draw(sctx, 1, &rnd);
++        ggml_backend_tensor_set(inp_uniform, &rnd, 0, sizeof(float));
++    }
++}
++
+ static void llama_sampler_dist_backend_reset(struct llama_sampler * smpl) {
+     auto * sctx = (llama_sampler_dist *) smpl->ctx;
+     sctx->inp_uniforms.clear();
+@@ -1495,7 +1552,8 @@ static void llama_sampler_top_k_backend_apply(
  
      if (data->candidates) {
          struct ggml_tensor * candidates_rows = ggml_reshape_2d(ctx, data->candidates, 1, data->candidates->ne[0]);
@@ -3267,7 +5105,7 @@ index d8cd441..e18fd97 100644
          ggml_set_name(data->candidates, "top_k_candidates");
      } else {
          data->candidates = top_k;
-@@ -4036,6 +4085,68 @@ static struct llama_sampler_i llama_sampler_logit_bias_i = {
+@@ -4036,6 +4094,153 @@ static struct llama_sampler_i llama_sampler_logit_bias_i = {
      /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_logit_bias>,
  };
  
@@ -3333,14 +5171,99 @@ index d8cd441..e18fd97 100644
 +    GGML_ASSERT(i == inputs.size());
 +}
 +
++bool llama_sampler_backend_rows_params(const llama_sampler * sampler, llama_sampler_rows_params & params) {
++    if (sampler->iface != &llama_sampler_chain_i) {
++        return false;
++    }
++
++    params = { 0, 2.0f, -INFINITY, 1.0f };
++
++    bool greedy = false;
++    int  stage  = 0; // the operation has a fixed order
++    auto next   = [&stage](int s) { const bool ok = stage < s; stage = s; return ok; };
++
++    for (const auto & entry : ((const llama_sampler_chain *) sampler->ctx)->samplers) {
++        const auto * smpl = entry.ptr;
++        if (!entry.is_backend) {
++            return false;
++        }
++        if (smpl->iface == &llama_sampler_empty_i) {
++            continue;
++        }
++        if (smpl->iface == &llama_sampler_top_k_i) {
++            params.k = ((const llama_sampler_top_k *) smpl->ctx)->k;
++            if (!next(1) || params.k > GGML_SAMPLE_ROWS_K) {
++                return false;
++            }
++        } else if (smpl->iface == &llama_sampler_top_p_i) {
++            params.top_p = ((const llama_sampler_top_p *) smpl->ctx)->p;
++            if (!next(2)) {
++                return false;
++            }
++        } else if (smpl->iface == &llama_sampler_min_p_i) {
++            params.log_min_p = logf(((const llama_sampler_min_p *) smpl->ctx)->p);
++            if (!next(3)) {
++                return false;
++            }
++        } else if (smpl->iface == &llama_sampler_temp_i || smpl->iface == &llama_sampler_temp_ext_i) {
++            float temp = 0.0f;
++            if (smpl->iface == &llama_sampler_temp_i) {
++                temp = ((const llama_sampler_temp *) smpl->ctx)->temp;
++            } else {
++                const auto * sctx = (const llama_sampler_temp_ext *) smpl->ctx;
++                if (sctx->delta > 0.0f && sctx->temp > 0.0f) {
++                    return false;
++                }
++                temp = sctx->temp;
++            }
++            if (!next(4)) {
++                return false;
++            }
++            if (temp > 0.0f) {
++                params.inv_temp = 1.0f/temp;
++            } else {
++                greedy = true;
++            }
++        } else if (smpl->iface == &llama_sampler_dist_i) {
++            if (!next(5)) {
++                return false;
++            }
++        } else if (smpl->iface == &llama_sampler_greedy_i) {
++            if (!next(5)) {
++                return false;
++            }
++            greedy = true;
++        } else {
++            return false;
++        }
++    }
++
++    if (greedy) {
++        // top-p and min-p never remove the best word
++        params = { 1, 2.0f, -INFINITY, 1.0f };
++    }
++
++    return stage == 5 && params.k > 0;
++}
++
++void llama_sampler_backend_rows_draw(llama_sampler * sampler, uint32_t n, std::vector<float> & u) {
++    u.assign(n, 0.0f);
++
++    for (auto & entry : ((llama_sampler_chain *) sampler->ctx)->samplers) {
++        if (entry.ptr->iface == &llama_sampler_dist_i) {
++            llama_sampler_dist_draw((llama_sampler_dist *) entry.ptr->ctx, n, u.data());
++        }
++    }
++}
++
  struct llama_sampler * llama_sampler_init_logit_bias(
                           int32_t   n_vocab,
                           int32_t   n_logit_bias,
 diff --git a/src/llama-sampler.h b/src/llama-sampler.h
-index e5db298..a0273ce 100644
+index e5db298..1f2b210 100644
 --- a/src/llama-sampler.h
 +++ b/src/llama-sampler.h
-@@ -33,11 +33,27 @@ struct llama_sampler_chain {
+@@ -33,11 +33,40 @@ struct llama_sampler_chain {
      mutable int64_t t_sample_us;
  
      mutable int32_t n_sample;
@@ -3364,6 +5287,19 @@ index e5db298..a0273ce 100644
 +// returns false if a sampler has inputs that are not known here
 +bool llama_sampler_backend_inputs_save  (const llama_sampler * sampler,       std::vector<std::vector<ggml_tensor *>> & inputs);
 +void llama_sampler_backend_inputs_select(      llama_sampler * sampler, const std::vector<std::vector<ggml_tensor *>> & inputs);
++
++// What a chain does, if the one-step operation for all rows can do it (ggml-sample-rows.h): [top-k] [top-p] [min-p] [temperature]
++// and then a draw, or the best word.
++struct llama_sampler_rows_params {
++    int32_t k;
++    float   top_p;     // >= 1: off
++    float   log_min_p; // -INFINITY: off
++    float   inv_temp;
++};
++bool llama_sampler_backend_rows_params(const llama_sampler * sampler, llama_sampler_rows_params & params);
++
++// The next n random numbers of the chain, as its backend_set_input takes them for n outputs. Zeros if it does not draw.
++void llama_sampler_backend_rows_draw(llama_sampler * sampler, uint32_t n, std::vector<float> & u);
 +
  struct llama_sampler * llama_sampler_init_dry_testing(
          float   dry_multiplier,
@@ -3688,10 +5624,36 @@ index 6ccf520..e50a447 100644
              reasoning_budget = opt.reasoning_budget;
          }
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 7907794..a25e56c 100644
+index 7907794..d56b597 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -3877,6 +3877,8 @@ private:
+@@ -1,4 +1,5 @@
+ #include "server-context.h"
++#include "server-spec-depth.h"
+ #include <atomic>
+ #include <thread>
+ #include "base64.hpp"
+@@ -317,6 +318,9 @@ struct server_slot {
+ 
+     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
+     std::vector<std::vector<llama_token_data>> spec_draft_q;
++
++    // how sure the drafter was of each step
++    std::vector<float> spec_conf;
+     llama_tokens spec_prompt;
+     std::vector<int32_t> spec_i_batch;
+     common_prompt_checkpoint spec_ckpt;
+@@ -1193,6 +1197,9 @@ private:
+ 
+     common_speculative_ptr spec;
+ 
++    // chooses how many guessed words to check in each round
++    server_spec_depth spec_depth;
++
+     bool add_bos_token = true;
+ 
+     int32_t n_ctx; // total context for all clients / slots
+@@ -3877,6 +3884,8 @@ private:
              }
          }
  
@@ -3700,7 +5662,23 @@ index 7907794..a25e56c 100644
          try {
              scoped_timer t(t_pre_decode, n_pre_decode);
              pre_decode();
-@@ -4226,9 +4228,13 @@ private:
+@@ -4184,6 +4193,7 @@ private:
+ 
+                     // stale candidates: a replay never reads them, a new draft refills them
+                     slot.spec_draft_q.clear();
++                    slot.spec_conf.clear();
+ 
+                     if (!slot.spec_draft.empty()) {
+                         // we have a previous (partial) draft to reuse
+@@ -4214,6 +4224,7 @@ private:
+                             /* .prompt   = */ &slot.spec_prompt,
+                             /* .result   = */ &slot.spec_draft,
+                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
++                            /* .result_conf = */ &slot.spec_conf,
+                             /* .temp     = */ slot.task->params.sampling.temp,
+                             /* .seed     = */ slot.task->params.sampling.seed,
+                         };
+@@ -4226,9 +4237,37 @@ private:
  
          // generate the actual drafts (if any)
          if (!drafting.empty()) {
@@ -3711,10 +5689,34 @@ index 7907794..a25e56c 100644
 +                ggml_gap_mark("dw1", 0);
              });
 +            ggml_gap_mark("dq1", 0);
++        }
++
++        // how many of the guesses are worth checking
++        if (spec_depth.enabled && !drafting.empty()) {
++            std::vector<const std::vector<float> *> conf;
++            int n_max = 0;
++            for (auto * slot : drafting) {
++                if (!slot->spec_draft.empty() && slot->spec_conf.size() >= slot->spec_draft.size()) {
++                    conf.push_back(&slot->spec_conf);
++                    n_max = std::max(n_max, (int) slot->spec_draft.size());
++                }
++            }
++            const int n_cfg = common_speculative_n_max(spec.get());
++            if (conf.size() == drafting.size() && n_cfg > 1) {
++                const int n = spec_depth.choose(conf, n_max, n_cfg, (int) (generating.size() - drafting.size()));
++                for (auto * slot : drafting) {
++                    if ((int) slot->spec_draft.size() > n) {
++                        slot->spec_draft.resize(n);
++                        if (!slot->spec_draft_q.empty()) {
++                            slot->spec_draft_q.resize(n);
++                        }
++                    }
++                }
++            }
          }
  
          // make checkpoints if needed
-@@ -4263,6 +4269,7 @@ private:
+@@ -4263,6 +4302,7 @@ private:
                      //const int64_t t_start = ggml_time_us();
  
                      ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
@@ -3722,7 +5724,7 @@ index 7907794..a25e56c 100644
  
                      //const int64_t t_total = ggml_time_us() - t_start;
                      //printf("checkpoint total: %f ms\n", t_total / 1000.0);
-@@ -4279,6 +4286,8 @@ private:
+@@ -4279,11 +4319,15 @@ private:
              }
          });
  
@@ -3731,7 +5733,14 @@ index 7907794..a25e56c 100644
          // update the batch with the sampled/drafted tokens
          iterate(generating, [&](server_slot & slot) {
              slot.handle_last_sampled_token(batch);
-@@ -5095,12 +5104,16 @@ private:
+         });
+ 
++        spec_depth.begin((int) generating.size(), (int) batch.size());
++
+         // process in chunks of params.n_batch
+         int32_t n_batch  = llama_n_batch(ctx_tgt);
+         int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
+@@ -5095,12 +5139,16 @@ private:
          // yield to the queue, so we can still handle metrics tasks while decoding
          // note: the sync is done here too, so that the wait is also covered by the yield
          int ret = 0;
@@ -3748,7 +5757,7 @@ index 7907794..a25e56c 100644
  
          if (ret != 0) {
              // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
-@@ -5172,9 +5185,13 @@ private:
+@@ -5172,9 +5220,13 @@ private:
          //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
          if (spec) {
              bool ok = true;
@@ -3762,7 +5771,15 @@ index 7907794..a25e56c 100644
  
              if (!ok) {
                  SRV_ERR("%s", "failed to process speculative batch\n");
-@@ -5349,7 +5366,9 @@ private:
+@@ -5302,6 +5354,7 @@ private:
+             const int64_t t_now = ggml_time_us();
+ 
+             slot.stats.n_gen += 1;
++            spec_depth.n_done += 1;
+ 
+             if (slot.stats.n_gen == 1) {
+                 slot.stats.update_prompt_last();
+@@ -5349,7 +5402,9 @@ private:
  
              // verify and try to accept the draft
              {
@@ -3772,7 +5789,7 @@ index 7907794..a25e56c 100644
  
                  GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                  GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
-@@ -5373,6 +5392,7 @@ private:
+@@ -5373,6 +5428,7 @@ private:
                  }
  
                  GGML_ASSERT(accepted.size() >= 1);
@@ -3780,7 +5797,25 @@ index 7907794..a25e56c 100644
  
                  const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
  
-@@ -5449,7 +5469,9 @@ private:
+@@ -5388,6 +5444,8 @@ private:
+                             SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
+                         }
+ 
++                        spec_depth.accepted(slot.spec_conf, (int) n_draft, (int) accepted.size() - 1);
++
+                         // partial acceptance is not supported by the context -> truncate the draft and restore the state
+                         slot.spec_is_replay = true;
+                         slot.spec_draft = std::move(accepted);
+@@ -5416,6 +5474,8 @@ private:
+                 }
+ 
+                 common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
++                spec_depth.accepted(slot.spec_conf, (int) n_draft, (int) accepted.size() - 1);
++                spec_depth.n_done += (int) accepted.size();
+ 
+                 slot.spec_draft = std::move(accepted);
+             }
+@@ -5449,7 +5509,9 @@ private:
              slot.sampled = ids.back(); // last accepted token
              SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
  
@@ -3790,7 +5825,16 @@ index 7907794..a25e56c 100644
  
              for (size_t i = 0; i < ids.size(); ++i) {
                  completion_token_output result;
-@@ -6057,6 +6079,7 @@ static json get_res_model_info(const server_context_meta & meta) {
+@@ -5478,6 +5540,8 @@ private:
+ 
+             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
+         });
++
++        spec_depth.end(ggml_time_us(), off == 0 && n_batch_tokens == batch.size() && n_batch_tokens == spec_depth.n_words);
+     }
+ 
+     // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model
+@@ -6057,6 +6121,7 @@ static json get_res_model_info(const server_context_meta & meta) {
              meta.model_output_modalities)},
          {"created",  std::time(0)},
          {"owned_by", "llamacpp"},
@@ -3911,3 +5955,158 @@ index 2e3f628..447e16a 100644
      // callback functions
      std::function<bool(server_task &&, bool)> callback_new_task;
      std::function<void(void)>                 callback_update_slots;
+diff --git a/tools/server/server-spec-depth.h b/tools/server/server-spec-depth.h
+new file mode 100644
+index 0000000..8b80e8e
+--- /dev/null
++++ b/tools/server/server-spec-depth.h
+@@ -0,0 +1,149 @@
++#pragma once
++
++// How many guessed words to check this round.
++//
++// Every guess makes the round longer, and it only pays when it is likely to be accepted. The drafter says how sure it is of
++// each step; this learns from the running server how often such a step is really accepted, and how much time a word costs,
++// and then keeps a guess while it adds more words per second than the round gives on average.
++//
++// All users in a round get the same number of guesses, because the engine splits rows of different lengths into several passes.
++// The decision to keep guess n + 1 only looks at the guesses before it, never at guess n + 1 itself: that keeps the
++// distribution of the answer exact when the guesses are sampled.
++//
++// LLAMA_SPEC_DEPTH=0 turns it off, LLAMA_SPEC_DEPTH_LOG=1 prints what it learned.
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <vector>
++
++struct server_spec_depth {
++    static constexpr int N_BIN = 12;
++    static constexpr int N_POS = 3; // first guess, second and third, later ones
++    static constexpr int N_TOK = 256;
++
++    const bool enabled = [] { const char * e = getenv("LLAMA_SPEC_DEPTH");     return !e || atoi(e) != 0; }();
++    const bool log     = [] { const char * e = getenv("LLAMA_SPEC_DEPTH_LOG"); return  e && atoi(e) != 0; }();
++
++    // accepted and tried, by how sure the drafter was; starts from a mild guess that quickly loses its weight
++    double hit[N_POS][N_BIN];
++    double num[N_POS][N_BIN];
++
++    // time of a round against its number of words: weighted sums for a straight line, plus the mean error per word count
++    double w = 0, wx = 0, wy = 0, wxx = 0, wxy = 0;
++    double cost_a = 0, cost_b = 0;
++    double res[N_TOK + 1] = {}, res_n[N_TOK + 1] = {};
++
++    // words and time by number of users
++    std::vector<double> sum_words, sum_us;
++
++    int64_t t_prev  = 0; // end of the last round, 0 when the next one can not be timed
++    int     n_users = 0;
++    int     n_words = 0; // words in this round's batch, 0 when it is not a plain round
++    int     n_seen  = 0;
++    int     n_done  = 0; // words handed out in this round
++
++    server_spec_depth() {
++        for (int p = 0; p < N_POS; p++) {
++            for (int b = 0; b < N_BIN; b++) {
++                num[p][b] = 6.0;
++                hit[p][b] = 6.0*(0.15 + 0.75*(b + 0.5)/N_BIN);
++            }
++        }
++    }
++
++    static int bin(float conf) { return std::clamp((int) (conf*N_BIN), 0, N_BIN - 1); }
++    static int pos(int i)      { return i == 0 ? 0 : i < 3 ? 1 : 2; }
++
++    double chance(float conf, int i) const { return hit[pos(i)][bin(conf)]/num[pos(i)][bin(conf)]; }
++
++    double cost(int x) const {
++        const int k = std::min(x, N_TOK);
++        return cost_a + cost_b*x + (res_n[k] > 0 ? res[k]/(res_n[k] + 12.0) : 0.0);
++    }
++
++    // conf: one row per user that has guesses; n_max: the longest of them; n_cfg: the longest the server may guess; n_other: users in the round without any
++    int choose(const std::vector<const std::vector<float> *> & conf, int n_max, int n_cfg, int n_other) {
++        const int u = (int) conf.size() + n_other;
++        if ((int) sum_us.size() <= u) {
++            sum_us.resize(u + 1, 0.0);
++            sum_words.resize(u + 1, 0.0);
++        }
++        if (n_seen < 16 || cost_b <= 0 || sum_us[u] <= 0) {
++            // no line through the times yet: try short and long rounds in turn, as parts of n_cfg: n_max depends on the later guesses
++            static const int part[4] = { 4, 2, 4, 1 };
++            return std::max(1, n_cfg*part[n_seen % 4]/4);
++        }
++        const double rate = sum_words[u]/sum_us[u];
++        std::vector<double> alive(conf.size(), 1.0);
++        int n = 0;
++        for (; n < n_max; n++) {
++            double gain = 0;
++            for (size_t s = 0; s < conf.size(); s++) {
++                alive[s] = n < (int) conf[s]->size() ? alive[s]*chance((*conf[s])[n], n) : 0.0;
++                gain    += alive[s];
++            }
++            const int x = (int) conf.size()*(n + 1) + n_other;
++            // a step in the time (a slower kernel from some size on) must not hide behind the slope, nor noise make a word free
++            const double extra = std::max(cost(x + (int) conf.size()) - cost(x), 0.4*cost_b*conf.size());
++            if (gain <= rate*extra) {
++                break;
++            }
++        }
++        return n;
++    }
++
++    void begin(int users, int words) { n_users = users; n_words = words; n_done = 0; }
++
++    void accepted(const std::vector<float> & conf, int n_checked, int n_ok) {
++        for (int i = 0; i < n_checked && i <= n_ok && i < (int) conf.size(); i++) {
++            double & a = hit[pos(i)][bin(conf[i])];
++            double & b = num[pos(i)][bin(conf[i])];
++            a = 0.998*a + (i < n_ok ? 1.0 : 0.0);
++            b = 0.998*b + 1.0;
++        }
++    }
++
++    void end(int64_t now, bool plain) {
++        const double dt = t_prev > 0 ? (double) (now - t_prev) : 0.0;
++        t_prev = now;
++        if (!plain || dt <= 0 || n_words <= 0 || n_users <= 0) {
++            return;
++        }
++        if (n_seen > 16 && cost_a > 0 && dt > 3.0*cost(n_words)) {
++            return; // a pause, not a round
++        }
++        n_seen++;
++        const double k = 0.998;
++        w = k*w + 1; wx = k*wx + n_words; wy = k*wy + dt; wxx = k*wxx + (double) n_words*n_words; wxy = k*wxy + n_words*dt;
++        const double var = wxx/w - (wx/w)*(wx/w);
++        if (w > 8 && var > 0.2) {
++            const double b = (wxy/w - (wx/w)*(wy/w))/var;
++            if (b > 0) {
++                cost_b = b;
++            }
++        }
++        cost_a = std::max(0.0, wy/w - cost_b*wx/w);
++        const int x = std::min(n_words, N_TOK);
++        res  [x] = 0.98*res  [x] + (dt - cost_a - cost_b*n_words);
++        res_n[x] = 0.98*res_n[x] + 1.0;
++        if ((int) sum_us.size() <= n_users) {
++            sum_us.resize(n_users + 1, 0.0);
++            sum_words.resize(n_users + 1, 0.0);
++        }
++        sum_words[n_users] = 0.99*sum_words[n_users] + n_done;
++        sum_us   [n_users] = 0.99*sum_us   [n_users] + dt;
++        if (log && n_seen % 512 == 0) {
++            fprintf(stderr, "spec depth: %d rounds, a round takes %.2f ms + %.3f ms per word, first guess accepted at 15%% / 50%% / 95%% sure: %.2f %.2f %.2f, words per ms by users:",
++                    n_seen, cost_a/1e3, cost_b/1e3, chance(0.15f, 0), chance(0.5f, 0), chance(0.95f, 0));
++            for (size_t u = 1; u < sum_us.size(); u++) {
++                if (sum_us[u] > 0) {
++                    fprintf(stderr, " %zu:%.3f", u, 1e3*sum_words[u]/sum_us[u]);
++                }
++            }
++            fprintf(stderr, "\n");
++        }
++    }
++};

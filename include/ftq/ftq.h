@@ -608,6 +608,7 @@ static inline void ftq_linear_op_init(ftq_linear_op *op) {
 #define FTQ_MOE_SKIP_MISSING        (1u << 0)
 #define FTQ_MOE_KEEP_ROT_OUT        (1u << 1)
 #define FTQ_MOE_MISSING_IS_ERROR    (1u << 2) /* Sets FTQ_MOE_STATUS_MISSING_SLOT in op->status */
+#define FTQ_MOE_FEW_TOKENS          (1u << 3) /* Hint, CUDA: up to 32 tokens may use the kernels for few tokens, which add in F32 */
 
 #define FTQ_MOE_STATUS_BAD_HEADER     (1u << 0)
 #define FTQ_MOE_STATUS_CLASS_MISMATCH (1u << 1)
