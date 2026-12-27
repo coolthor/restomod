@@ -350,7 +350,7 @@ A later run on the same day, with about 12 GB of VRAM used by other workloads on
 
 On the RTX 2080 Ti, the same change (up to 3 guesses, threshold 0) helps a single request a little (103 vs. 95.5 with MTP 1) and costs a little with four at once (144–148 vs. 152–157), so we stick with MTP 1 there.
 
-Reading took 3.1 s for 31,523 tokens, 13.1 s for 126,583 and 29.7 s for 254,416. The 144 questions came out at 105 and 106, in the same range as on the 2080 Ti.
+Reading took 3.1 s for 31,523 tokens, 13.1 s for 126,583 and 29.7 s for 254,416. (On long texts, version `e6` is about twice as fast on this card, see [below](#reading-long-texts-faster-december-28-2026).) The 144 questions came out at 105 and 106, in the same range as on the 2080 Ti.
 
 ## Several users at once, and a smaller draft model (December 27, 2026)
 
@@ -404,6 +404,51 @@ Total tokens per second with these settings:
 To build for the GX10, use `-DCMAKE_CUDA_ARCHITECTURES=121`; we used CUDA 13.2 and GCC 13.
 
 `Needletail-draft.gguf` is [quant-mind's draft model](https://huggingface.co/quant-mind/Swift-Qwen4-35B-A3B-Dflash2-Agent) with its layers in 4 bits and its own 4-bit copy of the output word table. Without that copy, every draft step reads the big model's 8-bit output table, which took longer than the rest of the step.
+
+## Reading long texts faster (December 28, 2026)
+
+Before it answers, the model has to read the whole prompt. On long texts that was the slow part of this engine, so version `e6` reworks it. The model file and the commands stay the same.
+
+Seconds to read one text, with the command from the front page (one request, MTP 1, 262,144 tokens of context, image encoder loaded):
+
+| Tokens | RTX 2080 Ti, before | now | GX10, before | now | RTX 5090, before | now |
+|---:|---:|---:|---:|---:|---:|---:|
+| 7,691 | 3.8 | **3.1** | 3.5 | **1.8** | 1.4 | **0.8** |
+| 64,523 | 30.6 | **26.4** | 30.0 | **14.3** | 6.4 | **3.4** |
+| 130,059 | 66.5 | **55.7** | 64.6 | **30.5** | 14.0 | **7.1** |
+| 260,107 | 153.5 | **117.7** | 153.1 | **68.1** | 31.1 | **15.3** |
+
+*Both versions were measured on the same day on each card. The new RTX 5090 times are the median of four runs. All others are single runs.*
+
+Speculative decoding adds to these times, because the MTP layer reads the text as well. Without it, the RTX 5090 reads 130,059 tokens in 6.2 s and 260,107 in 13.3 s.
+
+Most of the new kernels need compute capability 9.0 or higher, which the RTX 50 series and the GX10 have. That is why the RTX 2080 Ti gains less.
+
+| What changed | Cards | Off switch |
+|---|---|---|
+| **Experts.** Two of the three expert matrices are applied in one pass, the next weights are unpacked while the card multiplies the current ones, and the outputs are added up right away instead of being written to memory first. | 9.0 and up | `FTQ_MOE_READ_DUAL=0`, `FTQ_MOE_READ_WHOLE=0`, `FTQ_MOE_READ_WIDE=0`, `FTQ_MOE_READ_SUM=0` |
+| **8-bit matrices.** Long batches get their own kernel. While loading, the engine also gives every 128 values one shared scale instead of one per 32. | 9.0 and up | `GGML_CUDA_MMQ_LONG=0`, `LLAMA_Q8_ONE_SCALE=0` |
+| **Linear attention.** The kernel works through a batch in two stages instead of token by token, and handles the operations around it in the same pass. | 9.0 and up, some parts on all | `GGML_CUDA_GDN_LONG=0`, `GGML_CUDA_GDN_LONG_MERGE=0`, `GGML_CUDA_CONV_LONG=0`, `GGML_CUDA_GT_LONG=0` |
+| **Sparse attention.** Faster scoring and picking of the 512 earlier pieces each token looks at. | all | `GGML_CUDA_QSA_SCORE=0`, `GGML_CUDA_TOP_K_PART=0`, `LLAMA_KPOOL_RANGES=0` |
+| **Hyper-connections and the shared expert.** Several steps joined into one, including the refusal switch. | 9.0 and up | `GGML_CUDA_HC_LONG=0`, `GGML_CUDA_HC_CAP=0`, `GGML_CUDA_SX_LONG=0` |
+| **16-bit intermediates.** While reading, values between the layers' operations stay in BF16, the type the model was trained in. | 9.0 and up | `LLAMA_READ_BF16=0` |
+| **No waiting between batches.** The next batch is prepared and queued while the card is still working on the current one. | all | `GGML_SCHED_AHEAD=0` |
+
+**Switching between long conversations.** When a new conversation needs the slot, the engine first moves the old one to system memory. After a 260,107-token text that is 4 GB. On the RTX 5090 this took 1.5 to 7 seconds in four test runs, and 20 seconds in an earlier one, and the new question had to wait for it. The engine now copies in chunks through its pinned buffer with several CPU threads, which took 0.5 to 2.5 seconds in four runs. The saved bytes are identical. `GGML_CUDA_COPY_PIECES=0` turns it off.
+
+**Writing** changed little. We ran the two versions alternately on the RTX 5090, four times each, and took the medians. With MTP 1, one user went from 290 to 306 tokens per second, and four users went from 623 to 635 in total. Without speculation, 16 users went from 1,112 to 1,179 in total. The card was warmer than in the tables above, so compare these only with each other.
+
+**Same answers?** Not word for word, because the new kernels round differently. To see whether the model got worse, we fed it answers written by the original 16-bit model and counted how often it would have picked the same next word, at 27,130 positions:
+
+| Same next word as the original | Before | Now |
+|---|---:|---:|
+| RTX 2080 Ti | 93.10% | 93.11% |
+| GX10 | 93.14% | 93.07% |
+| RTX 5090 | 93.17% | 92.99% |
+
+We also ran our 574 hard questions on the RTX 5090, with uncensoring off: 452 and 445 right in two runs, against 453 for the version before. Neither differs significantly from it (p = 1.0 and 0.34).
+
+Some of these kernels are adapted from other open-source work. [THIRD_PARTY.md](../THIRD_PARTY.md) has the credits.
 
 ## Not tested
 

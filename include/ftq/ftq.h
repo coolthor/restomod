@@ -36,6 +36,7 @@ extern "C" {
 #define FTQ_DTYPE_BLOCK_I8  4u  /* Block-quantized int8 (see ftq_act_block_i8_desc; e.g. 32-elem 36B blocks) */
 #define FTQ_DTYPE_I32       5u
 #define FTQ_DTYPE_U32       6u
+#define FTQ_DTYPE_BF16      7u  /* CUDA, ftq_moe_routed_op only: x_dtype, and y_dtype with FTQ_MOE_OUT_WEIGHTED_REDUCE where the grouped sum is supported */
 
 /* Tensor / activation domain */
 #define FTQ_DOMAIN_LOGICAL  0u
@@ -355,6 +356,7 @@ static inline ftq_status ftq_weight_bind_blob(ftq_ctx *ctx, ftq_buf blob, const 
 #define FTQ_MOE_CAP_SHARED_ROT_OUT      (1u << 3)
 #define FTQ_MOE_CAP_WEIGHTED_REDUCE     (1u << 4)
 #define FTQ_MOE_CAP_DYNAMIC             (1u << 5)
+#define FTQ_MOE_CAP_GROUPED_SUM         (1u << 6)  /* WEIGHTED_REDUCE of 32 tokens and more with W8A8: summed inside the kernel, F32 or BF16 */
 
 typedef struct ftq_moe_part_desc {
     uint32_t           struct_size;
@@ -621,8 +623,8 @@ typedef struct ftq_moe_routed_op {
     uint32_t                     top_k;
     uint32_t                     n_x_slots;
     uint32_t                     n_logical_experts;
-    uint32_t                     x_dtype;      /* FTQ_DTYPE_F32 | F16 | BLOCK_I8 */
-    uint32_t                     y_dtype;      /* FTQ_DTYPE_F32 | F16 */
+    uint32_t                     x_dtype;      /* FTQ_DTYPE_F32 | F16 | BF16 | BLOCK_I8 */
+    uint32_t                     y_dtype;      /* FTQ_DTYPE_F32 | F16 | BF16 */
     uint32_t                     prec_flags;   /* 0 = strict F32; FTQ_PREC_ALLOW_* */
     uint32_t                     output_mode;  /* FTQ_MOE_OUT_SLOTS or FTQ_MOE_OUT_WEIGHTED_REDUCE */
     uint32_t                     flags;        /* FTQ_MOE_* */

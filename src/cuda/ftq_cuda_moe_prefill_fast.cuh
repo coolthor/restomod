@@ -92,7 +92,43 @@ struct MoePrefillFastGlu {
     ptrdiff_t y_slot_s;
     ptrdiff_t y_tok_s;
     bool skip_missing;                   /* FTQ_MOE_SKIP_MISSING; when false unrouted pairs are zeroed */
+    const ::ftq_cuda_moe_table *gate_tbl; /* gate as a table of its own (tbl is then up alone, rows = out rows), or NULL = packed */
+    bool x_bf16 = false;                 /* d_x of the call points to BF16 values, x strides in values; declines where F32 is needed */
 };
+
+/* The weighted sum over the experts of a token, made inside the kernel of the matrix (FTQ_MOE_OUT_WEIGHTED_REDUCE for many tokens). */
+struct MoePrefillFastSum {
+    const float *d_probs;                /* router weights [n_tokens, top_k] with element strides below */
+    ptrdiff_t probs_slot_s;
+    ptrdiff_t probs_tok_s;
+    void *d_y;                           /* [n_tokens, rows], F32 or BF16 */
+    ptrdiff_t y_tok_s;                   /* elements */
+    bool y_bf16;
+    const int32_t *d_ids = nullptr;      /* the routing of the call, set by the planner */
+    ptrdiff_t ids_slot_s = 0;
+    ptrdiff_t ids_tok_s = 0;
+    const int32_t *d_expert_to_slot = nullptr;
+    uint32_t n_logical_experts = 0u;
+    int32_t *d_acc = nullptr;            /* scratch, set by the planner: [n_tokens, rows] */
+    float *d_fac = nullptr;              /* scratch: [n_tokens, top_k] */
+    float *d_inv = nullptr;              /* scratch: [n_tokens] */
+};
+
+/*
+ * Whether a table can be read with the sum inside the kernel: static rate without a fine part, no rotation, every slot W8A8, width up to
+ * 512 and a multiple of 64, rows a multiple of 16. FTQ_MOE_READ_SUM=0 turns it off. _shape_ok leaves out the bound of the row scales.
+ */
+bool moe_prefill_sum_shape_ok(const ::ftq_cuda_moe_table *tbl);
+bool moe_prefill_sum_supported(const ::ftq_cuda_moe_table *tbl);
+
+/*
+ * y[t] = sum over k of probs[t, k] * (W[ids[t, k]] x[t, k]). The outputs of the matrix are added as 32-bit integers, so the result does not
+ * depend on the order of the blocks. Every token has its own power of two as scale, from a bound that rules out an overflow. Unrouted
+ * pairs add nothing.
+ */
+ftq_status launch_moe_grouped_sum(
+    const ::ftq_cuda_moe_table *tbl, const MoePrefillFastPlan &plan, const MoePrefillFastActs &acts,
+    const MoePrefillFastSum &sum, uint32_t n_tokens, cudaStream_t stream);
 
 /*
  * Plain grouped W8A8 Prefill (bucket 0). Drop-in replacement for the existing grouped W8A8 launcher:
@@ -117,6 +153,12 @@ ftq_status launch_moe_grouped_w8a8_fast(
 bool moe_packed_glu_prefill_supported(
     const ::ftq_cuda_moe_table *tbl, bool want_w8a8, bool need_f16_mma, bool need_simt,
     uint32_t glu_op, uint32_t bias_kind, uint32_t gate_bias_kind);
+
+/*
+ * Whether gate and up as two separate tables can go through the fused kernel: same shape, rate and lookup table, no fine
+ * bits, every slot filled, no rotation. FTQ_MOE_READ_DUAL=0 turns it off.
+ */
+bool moe_dual_glu_prefill_supported(const ::ftq_cuda_moe_table *gate, const ::ftq_cuda_moe_table *up);
 
 /*
  * Fused packed gate/up + GLU grouped Prefill (W8A8 bucket 0). Launches the W8A8 kernel, then zeroes

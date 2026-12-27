@@ -334,10 +334,11 @@ if(FTQ_BUILD_TESTS)
         ftq_add_test_suite_obj(ftq_test_cuda_gemm_i8_obj tests/cuda/test_cuda_gemm_i8.cu)
         ftq_add_test_suite_obj(ftq_test_cuda_moe_obj tests/cuda/test_cuda_moe.cu)
         ftq_add_test_suite_obj(ftq_test_cuda_moe_grouped_obj tests/cuda/test_cuda_moe_grouped.cu)
+        ftq_add_test_suite_obj(ftq_test_cuda_moe_sum_obj tests/cuda/test_cuda_moe_sum.cu)
         foreach(cuda_obj IN ITEMS
                 ftq_test_cuda_core_obj ftq_test_cuda_gemm_matrix_obj
                 ftq_test_cuda_gemm_f32_obj ftq_test_cuda_gemm_i8_obj ftq_test_cuda_moe_obj
-                ftq_test_cuda_moe_grouped_obj)
+                ftq_test_cuda_moe_grouped_obj ftq_test_cuda_moe_sum_obj)
             target_link_libraries(${cuda_obj} PRIVATE ftq_cuda)
         endforeach()
         ftq_add_ctest_suite(test_ftq_cuda_core ftq_test_cuda_core ftq_test_cuda_core_obj ftq_cuda)
@@ -346,6 +347,7 @@ if(FTQ_BUILD_TESTS)
         ftq_add_ctest_suite(test_ftq_cuda_gemm_i8 ftq_test_cuda_gemm_i8 ftq_test_cuda_gemm_i8_obj ftq_cuda)
         ftq_add_ctest_suite(test_ftq_cuda_moe ftq_test_cuda_moe ftq_test_cuda_moe_obj ftq_cuda)
         ftq_add_ctest_suite(test_ftq_cuda_moe_grouped ftq_test_cuda_moe_grouped ftq_test_cuda_moe_grouped_obj ftq_cuda)
+        ftq_add_ctest_suite(test_ftq_cuda_moe_sum ftq_test_cuda_moe_sum ftq_test_cuda_moe_sum_obj ftq_cuda)
         list(APPEND FTQ_TEST_OBJECTS
             $<TARGET_OBJECTS:ftq_test_cuda_core_obj>
             $<TARGET_OBJECTS:ftq_test_cuda_gemm_matrix_obj>
@@ -353,6 +355,7 @@ if(FTQ_BUILD_TESTS)
             $<TARGET_OBJECTS:ftq_test_cuda_gemm_i8_obj>
             $<TARGET_OBJECTS:ftq_test_cuda_moe_obj>
             $<TARGET_OBJECTS:ftq_test_cuda_moe_grouped_obj>
+            $<TARGET_OBJECTS:ftq_test_cuda_moe_sum_obj>
         )
         target_compile_definitions(test_ftq PRIVATE FTQ_WITH_CUDA=1)
         target_link_libraries(test_ftq PRIVATE ftq_cuda)
@@ -415,6 +418,7 @@ if(FTQ_BUILD_TESTS)
             test_ftq_cuda_gemm_i8
             test_ftq_cuda_moe
             test_ftq_cuda_moe_grouped
+            test_ftq_cuda_moe_sum
             PROPERTIES
                 LABELS "cuda;full"
                 ENVIRONMENT "CUDA_DEVICE_ORDER=PCI_BUS_ID"

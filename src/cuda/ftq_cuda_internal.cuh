@@ -1928,12 +1928,11 @@ static __device__ __forceinline__ void decode_w8_tile_pairs_fast(
 }
 
 // Single 128B warp coalesced load covering two consecutive tiles (tc2, tc2+1) for NC=32, FB=0.
-static __device__ __forceinline__ void decode_w8_tile_pair_2x_nc32_fb0(
-    const uint32_t *words0, const uint16_t *lut_signed,
+static __device__ __forceinline__ void decode_w8_tile_pair_2x_nc32_fb0_word(
+    const uint32_t w_both, const uint16_t *lut_signed,
     unsigned lut_shift, unsigned lut_mask,
-    unsigned lane, unsigned gid, unsigned t,
+    unsigned gid, unsigned t,
     uint32_t &a0, uint32_t &a1, uint32_t &a2, uint32_t &a3) {
-    const uint32_t w_both = words0[lane];
     auto lookup_p = [&](unsigned s) -> uint32_t {
         uint32_t h = s * 0x61C88647u;
         unsigned idx = (h >> lut_shift) & lut_mask;
@@ -1960,6 +1959,14 @@ static __device__ __forceinline__ void decode_w8_tile_pair_2x_nc32_fb0(
          (lookup_p(__funnelshift_r(c1a, p1a, sh_hi) & 0xffffu) << 16);
     a3 = lookup_p(__funnelshift_r(c1b, p1b, sh_lo) & 0xffffu) |
          (lookup_p(__funnelshift_r(c1b, p1b, sh_hi) & 0xffffu) << 16);
+}
+
+static __device__ __forceinline__ void decode_w8_tile_pair_2x_nc32_fb0(
+    const uint32_t *words0, const uint16_t *lut_signed,
+    unsigned lut_shift, unsigned lut_mask,
+    unsigned lane, unsigned gid, unsigned t,
+    uint32_t &a0, uint32_t &a1, uint32_t &a2, uint32_t &a3) {
+    decode_w8_tile_pair_2x_nc32_fb0_word(words0[lane], lut_signed, lut_shift, lut_mask, gid, t, a0, a1, a2, a3);
 }
 
 // Single coalesced warp sweep covering two consecutive tiles (tc2, tc2+1) for any static (NC, FB).
@@ -2366,6 +2373,8 @@ struct ftq_cuda_moe_table {
     const float *few_scales = nullptr;
     ptrdiff_t few_scales_stride = 0;
     size_t few_row_pitch = 0u;
+    bool whole_default = false; /* compute capability 9.0 and up: the kernels of ftq_cuda_moe_prefill_fast.cu with the whole input in shared memory are on */
+    float max_abs_scale = 0.0f; /* largest row scale of all matrices, 0 = not known. Bound for the integer sums of ftq_cuda_moe_prefill_fast.cu */
 
     ftq_cuda_internal::Buffer<ftq_cuda_internal::Weights> d_experts;
     ftq_cuda_internal::Buffer<unsigned> d_expert_pr;

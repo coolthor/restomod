@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "ftq_cuda_internal.cuh"
+#include "ftq_cuda_moe_prefill_fast.cuh"
 
 using namespace ftq_cuda_internal;
 
@@ -897,6 +898,7 @@ static ftq_status build_moe_table_part(
         tbl->owner_ctx = ctx;
         tbl->device = ctx->device;
         tbl->has_mma = device_has_mma(ctx->prop);
+        tbl->whole_default = ctx->prop.major >= 9;
         tbl->max_slots = n_slots;
 
         std::vector<Weights> h_experts(n_slots);
@@ -1259,6 +1261,13 @@ static ftq_status build_moe_table_part(
             tbl->few_scales = w0.scales;
             tbl->few_scales_stride = ds;
             tbl->few_row_pitch = w0.tile_row_pitch_bytes;
+            if (even && moe_prefill_sum_shape_ok(tbl.get()) && fp16_sc_slots.size() == n_slots) {
+                std::vector<float> h_scales(total_fp16_scales);
+                FTQ_CUDA_RETURN_IF_ERROR(cudaMemcpy(h_scales.data(), tbl->d_all_scales.p, h_scales.size() * sizeof(float), cudaMemcpyDeviceToHost));
+                float mx = 0.0f;
+                for (float s : h_scales) mx = std::max(mx, std::fabs(s));
+                tbl->max_abs_scale = std::isfinite(mx) ? mx : 0.0f;
+            }
         }
         FTQ_CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(nullptr));
         *out_table = std::move(tbl);
@@ -1284,6 +1293,9 @@ static void fill_cuda_moe_part_info(const ::ftq_cuda_moe_bundle *b, uint32_t par
     }
     if (moe_table_is_packed_glu_prefill_eligible(p)) {
         caps |= FTQ_MOE_CAP_PACKED_GLU_PREFILL;
+    }
+    if (moe_prefill_sum_supported(p)) {
+        caps |= FTQ_MOE_CAP_GROUPED_SUM;
     }
     out_info->caps = caps;
     out_info->rows = p->rows;

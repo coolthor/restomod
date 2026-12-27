@@ -20,10 +20,10 @@ Restomod 是改裝車的一種玩法：老車的外殼留著，裡面換上現�
 |---|---:|---:|---:|
 | 一個人用 | 每秒 108 token | 每秒 83 token | 每秒 295 token |
 | 四個人同時用，合計 | 每秒 187 token | 每秒 182 token | 每秒 663 token |
-| 讀完 130,000 token 的長文 | 65 秒 | 64 秒 | 14 秒 |
+| 讀完 130,000 token 的長文 | 56 秒 | 30 秒 | 7 秒 |
 | 顯示記憶體，含看圖 | 19.4 GiB | 19.5 GiB | 19.9 GiB |
 
-*2026 年 12 月 27 日用下面的指令量的，關掉思考，取 12 題的平均，題目有英文、中文和程式；RTX 5090 的速度是三輪的中位數。2080 Ti 的功耗上限設在 200 W（公版規格 250 W）。*
+*用下面的指令量的，關掉思考。讀長文的時間是 2026 年 12 月 28 日用 `e6` 版量的，其他數字是 12 月 27 日用前一版量的，兩版寫字的速度差不多。速度取 12 題的平均，題目有英文、中文和程式；RTX 5090 的速度是三輪的中位數。2080 Ti 的功耗上限設在 200 W（公版規格 250 W）。*
 
 ## 搭配的模型：針尾雨燕
 
@@ -71,6 +71,7 @@ build/bin/llama-server -m models/Needletail-35B-A3B-FTQ.gguf \
 
 - **測過的卡只有 22 GB 的 RTX 2080 Ti、RTX 5090 和華碩 GX10。** 24 GB 的 30、40 系列記憶體夠，但我們沒試過；11 GB 的卡放不下。
 - **它的長處是讓好幾個人共用一張卡。** 2080 Ti 上四個請求一起來，合計每秒 187 token。同一張卡跑另一套引擎 [Strata](https://github.com/Niko1221/Strata)，用同系列模型比較大的 4-bit 檔，四個請求合計大約 120。
+- **12 月 28 日的 `e6` 版讀長文快很多。** 130,000 token 的長文，RTX 5090 從 14 秒變 7 秒，GX10 從 65 秒變 30 秒，2080 Ti 從 67 秒變 56 秒。模型檔不用換，把這個專案拉到最新，從乾淨的 `llama.cpp` 重新編譯就好。
 - 肯回答不等於答對，重要的事要自己查證。
 - 目前沒有編譯好的執行檔。
 
@@ -82,4 +83,4 @@ build/bin/llama-server -m models/Needletail-35B-A3B-FTQ.gguf \
 - 底下的伺服器是 **[llama.cpp](https://github.com/ggml-org/llama.cpp)**。[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) 是 Qwen 團隊做的，[Swift](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) 是 UkisAI 做的。
 - 小批次的做法參考 [sankerXD](https://github.com/sankerXD) 的 [pull request](https://github.com/ggml-org/llama.cpp/pull/35643)。
 
-引擎程式是 AGPL-3.0-only，附原作者的署名條款，商業授權請洽原作者，見 [LICENSE](LICENSE)、[NOTICE](NOTICE)、[LICENSING.md](LICENSING.md)。改過的版本如果透過網路給別人用，AGPL 要求你也提供原始碼。模型檔是 Apache 2.0。
+引擎程式是 AGPL-3.0-only，附原作者的署名條款，商業授權請洽原作者，見 [LICENSE](LICENSE)、[NOTICE](NOTICE)、[LICENSING.md](LICENSING.md)，參考過的其他專案列在 [THIRD_PARTY.md](THIRD_PARTY.md)。改過的版本如果透過網路給別人用，AGPL 要求你也提供原始碼。模型檔是 Apache 2.0。

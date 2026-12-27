@@ -2421,7 +2421,8 @@ ftq_status cuda_moe_gemm_f32_device_with_epilogue(
 
     /* Fused packed gate/up + GLU grouped Prefill (declines when not applicable) */
     if ((prec_flags & FTQ_PREC_ALLOW_W8A8) != 0u &&
-        n_tokens > 4u && is_packed && epilogue->glu_op != FTQ_GLU_NONE) {
+        n_tokens > 4u && epilogue->glu_op != FTQ_GLU_NONE &&
+        (is_packed || (tbl_gate != nullptr && moe_dual_glu_prefill_supported(tbl_gate, tbl)))) {
         MoePrefillFastGlu pg{};
         pg.glu_op = epilogue->glu_op;
         pg.glu_alpha = glu_alpha;
@@ -2442,6 +2443,7 @@ ftq_status cuda_moe_gemm_f32_device_with_epilogue(
         pg.y_slot_s = y_slot_s;
         pg.y_tok_s = y_tok_s;
         pg.skip_missing = skip_missing;
+        pg.gate_tbl = is_packed ? nullptr : tbl_gate;
         bool handled = false;
         const ftq_status pg_st = try_launch_moe_prefill_packed_glu(
             ctx, tbl, n_tokens, top_k, n_x_slots, d_x, x_slot_s, x_tok_s, prec_flags, pg, stream, &handled);
