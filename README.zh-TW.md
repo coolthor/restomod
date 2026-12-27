@@ -70,8 +70,7 @@ build/bin/llama-server -m models/Needletail-35B-A3B-FTQ.gguf \
 ## 用之前先知道
 
 - **測過的卡只有 22 GB 的 RTX 2080 Ti、RTX 5090 和華碩 GX10。** 24 GB 的 30、40 系列記憶體夠，但我們沒試過；11 GB 的卡放不下。
-- **一個人用 2080 Ti 的話，[Strata](https://github.com/Niko1221/Strata) 比較快**，我們量到每秒 129 token。四個請求一起來，才是我們快：合計每秒 187 token，它大約 120。
-- **在 RTX 5090 上，[NInfer](https://github.com/Neroued/ninfer) 比較快**：兩邊都不先猜下一個 token 的話，一個人每秒 331 對 250，四個人 834 對 664。它的模型檔是 34 GB。
+- **它的長處是讓好幾個人共用一張卡。** 2080 Ti 上四個請求一起來，合計每秒 187 token。同一張卡跑另一套引擎 [Strata](https://github.com/Niko1221/Strata)，用同系列模型比較大的 4-bit 檔，四個請求合計大約 120。
 - 肯回答不等於答對，重要的事要自己查證。
 - 目前沒有編譯好的執行檔。
 

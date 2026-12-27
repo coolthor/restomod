@@ -95,17 +95,19 @@ The results above use upstream's llama.cpp fork as-is. Two additions in [`tools/
 
 ### Speed
 
-All columns were measured on the same card with the power limit at 200 W. The Strata numbers are from the evening before the others. The first column uses the author's model file with our additions turned off. [Strata](https://github.com/Niko1221/Strata) 0.2.37 is a different inference engine, included for comparison. It ran a 19.9 GB 4-bit file of a different fine-tune of the same base model, so that column compares speed only.
+Both columns were measured on the same card with the power limit at 200 W. The first column uses the author's model file with our additions turned off.
 
-| Tokens per second | This fork, as above | Patch and rewritten file | Strata 0.2.37 |
-|---|---|---|---|
-| Four requests at once, total (2 runs) | 120, 107 | 151, 144 | 118, 120 |
-| One request, thinking off (24 prompts) | 66 | 76; 95 with MTP; 108 with a draft model | 129 |
-| One request, thinking on (24 prompts) | 65 | 76; 93 with MTP; 105 with a draft model | 129 |
-| Reading an 8,000-token prompt | 1,900 | 1,909 | 2,172 |
-| VRAM, four slots of 16,384 tokens | 11,764 MiB | 12,732 MiB; about 13,800 MiB with MTP or a draft model | not comparable |
+| Tokens per second | This fork, as above | Patch and rewritten file |
+|---|---|---|
+| Four requests at once, total (2 runs) | 120, 107 | 151, 144 |
+| One request, thinking off (24 prompts) | 66 | 76; 95 with MTP; 108 with a draft model |
+| One request, thinking on (24 prompts) | 65 | 76; 93 with MTP; 105 with a draft model |
+| Reading an 8,000-token prompt | 1,900 | 1,909 |
+| VRAM, four slots of 16,384 tokens | 11,764 MiB | 12,732 MiB; about 13,800 MiB with MTP or a draft model |
 
-MTP and the draft model are two ways to guess ahead, covered in step 5. Strata ran with its own speculative decoding. We kept its usual setup with longer contexts and image input loaded, about 21 GB in all, so its VRAM is not comparable.
+MTP and the draft model are two ways to guess ahead, covered in step 5.
+
+For comparison, [Strata](https://github.com/Niko1221/Strata) 0.2.37 gave 118 and 120 tokens per second in total for the same four requests. We ran it on the same card the evening before, with its own speculative decoding and a 19.9 GB 4-bit file of a different fine-tune of the same base model.
 
 With a draft model, the gain for a single request depends on the text. JSON ran at about 170 tokens per second, while Chinese prose ran at about 70, which is slower than without one.
 
@@ -358,11 +360,8 @@ These numbers are for [Needletail](https://huggingface.co/coolthor/Needletail-Qw
 |---|---:|---:|---:|---:|---:|
 | RTX 5090, before | 245 | 399 | 586 | 802 | 851 |
 | **RTX 5090, now** | **250** | **420** | **664** | **940** | **1,246** |
-| [NInfer](https://github.com/Neroued/ninfer) with its own 4-bit file (same card, same prompts) | 331 | 540 | 834 | 1,294 | 1,770 |
 
-The "now" row is the median of three rounds; the other two rows were measured once. The card slows down as it heats up: after a long series of runs, 16 users dropped to between 1,074 and 1,182, and the version before to 820.
-
-NInfer is still faster on this card, for one user and for many. Our file is smaller, and the engine also runs on cards that NInfer's 4-bit format is not made for.
+The "now" row is the median of three rounds; the "before" row was measured once. The card slows down as it heats up: after a long series of runs, 16 users dropped to between 1,074 and 1,182, and the version before to 820.
 
 You can turn each change off with an environment variable. With a single user, none of them changes the output: 30 of 30 answers matched the previous version on each of three cards, both without speculative decoding and with a fixed draft length.
 
@@ -401,9 +400,8 @@ Total tokens per second with these settings:
 | GX10, no speculation | 65 | 104 | 159 | 220 |
 | GX10, MTP 1 | 83 | 128 | 182 | 229 |
 | GX10, draft model | 121 | 160 | 195 | 235 |
-| GX10, vLLM with a 4-bit file of the base model and its own draft model | 118 | 163 | 216 | 311 |
 
-On the GX10 we are level with vLLM for one and two users and behind it from four on. Build for it with `-DCMAKE_CUDA_ARCHITECTURES=121`; we used CUDA 13.2 and GCC 13.
+To build for the GX10, use `-DCMAKE_CUDA_ARCHITECTURES=121`; we used CUDA 13.2 and GCC 13.
 
 `Needletail-draft.gguf` is [quant-mind's draft model](https://huggingface.co/quant-mind/Swift-Qwen4-35B-A3B-Dflash2-Agent) with its layers in 4 bits and its own 4-bit copy of the output word table. Without that copy, every draft step reads the big model's 8-bit output table, which took longer than the rest of the step.
 

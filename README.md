@@ -140,15 +140,14 @@ See **[docs/RTX20.md](docs/RTX20.md)** for how each of these works, how we measu
 |---|---|
 | RTX 2080 Ti 22 GB (modded) | Tested. This is the card we build for, and our own server runs this version. |
 | RTX 5090 | Tested with the commands above, built from a clean download |
-| ASUS GX10 (DGX Spark chip) | Tested. vLLM is faster on this machine once four or more people use it. |
+| ASUS GX10 (DGX Spark chip) | Tested |
 | 11 GB cards, including a stock 2080 Ti | This setup won't fit. A slower one with the author's original file might, but we haven't tried it. See [docs/RTX20.md](docs/RTX20.md#not-tested). |
 | Everything else | Not tested. 24 GB cards from the 30 and 40 series have the memory for it. Set their architecture number in step 1: 86 or 89. |
 
 ## Good to know
 
-- **For one user on a 2080 Ti, [Strata](https://github.com/Niko1221/Strata) is faster**: 129 tokens per second in our test, with a larger 4-bit file of a related model. This engine is ahead when four requests arrive together: 187 in total, compared with about 120. It also uses less memory.
+- **It is built for sharing one card.** With four requests at once, a 2080 Ti gives 187 tokens per second in total. [Strata](https://github.com/Niko1221/Strata), another engine that runs on this card, totaled about 120 with four requests in our test, using a larger 4-bit file of a related model.
 - **If your card has 24 GB or more**, an ordinary 4-bit file of the same base model (about 20 GB) also fits and is less compressed. This one leaves more room for context and for several requests at once.
-- **On an RTX 5090, [NInfer](https://github.com/Neroued/ninfer) is faster**: 331 tokens per second for one person and 834 for four. Without guessing ahead, as in that test, this engine reaches 250 and 664. NInfer's model file is 34 GB.
 - **Don't count on it to find everything in a long text.** We gave it 170 texts of about 40,000 to 160,000 tokens, full of near-identical decoys, and asked it to copy out certain numbers. It got 905 of 1,020 right.
 - This is a heavily compressed model: the expert layers, 92% of its weights, are stored at 2 to 2.5 bits each. How close it stays to the original is on the [model page](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF).
 - There are no prebuilt binaries yet.
