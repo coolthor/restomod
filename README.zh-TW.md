@@ -27,9 +27,9 @@ Restomod 是改裝車的一種玩法：老車的外殼留著，裡面換上現�
 
 ## 搭配的模型：針尾雨燕
 
-[![針尾雨燕，去審查的 35B 模型，壓到 13.4 GB](docs/assets/restomod/needletail.jpg)](https://huggingface.co/coolthor/Needletail-35B-A3B-FTQ-GGUF/blob/main/README.zh-TW.md)
+[![針尾雨燕，去審查的 35B 模型，壓到 13.4 GB](docs/assets/restomod/needletail.jpg)](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF/blob/main/README.zh-TW.md)
 
-[針尾雨燕（Needletail）](https://huggingface.co/coolthor/Needletail-35B-A3B-FTQ-GGUF/blob/main/README.zh-TW.md)是我們替這個引擎做的模型，2026 年 12 月 28 日推出。這是我們做的去審查版本，以 Swift Qwen4-35B-A3B 為底，加強了台灣相關的訓練，名字來自台灣看得到的一種雨燕。檔案比一般 4-bit 檔小 39%，但跟原版模型接近的程度一樣。
+[針尾雨燕（Needletail）](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF/blob/main/README.zh-TW.md)是我們替這個引擎做的模型，2026 年 12 月 28 日推出。這是我們做的去審查版本，以 Swift Qwen4-35B-A3B 為底，加強了台灣相關的訓練，名字來自台灣看得到的一種雨燕。檔案比一般 4-bit 檔小 39%，但跟原版模型接近的程度一樣。
 
 ![574 題難題：針尾雨燕對 457 題，5-bit 版對 458 題。從長文裡抄 1,020 個號碼：針尾雨燕抄對 905 個，5-bit 版 859 個。](docs/assets/restomod/scores-zh.png)
 
@@ -54,7 +54,7 @@ cmake --build build --target llama-server -j 8
 
 # 2. 下載模型(13.4 GB)、字典檔(n-gram 表,11.5 GB,放在系統記憶體)和看圖用的檔(0.9 GB)
 pip install -U huggingface_hub
-hf download coolthor/Needletail-35B-A3B-FTQ-GGUF Needletail-35B-A3B-FTQ.gguf --local-dir models
+hf download coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF Needletail-35B-A3B-FTQ.gguf --local-dir models
 hf download FIT17/Qwen4-35B-A3B-FTQ-GGUF ngram-Qwen4-35B-A3B-IQ4_NL.gguf mmproj-Qwen4-35B-A3B-BF16.gguf --local-dir models
 
 # 3. 啟動

@@ -27,9 +27,9 @@ These are for Needletail, our own 35B model in a 13.4 GB file. More about it [be
 
 ## The model: Needletail
 
-[![Needletail, an uncensored 35B model in a 13.4 GB file](docs/assets/restomod/needletail.jpg)](https://huggingface.co/coolthor/Needletail-35B-A3B-FTQ-GGUF)
+[![Needletail, an uncensored 35B model in a 13.4 GB file](docs/assets/restomod/needletail.jpg)](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF)
 
-[Needletail](https://huggingface.co/coolthor/Needletail-35B-A3B-FTQ-GGUF) is the model we made for this engine, released on December 28, 2026. It's a small, uncensored version of Swift Qwen4-35B-A3B with extra training on facts about Taiwan, named after a swift that lives there. The file is 39% smaller than an ordinary 4-bit one and stays just as close to the original model.
+[Needletail](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF) is the model we made for this engine, released on December 28, 2026. It's a small, uncensored version of Swift Qwen4-35B-A3B with extra training on facts about Taiwan, named after a swift that lives there. The file is 39% smaller than an ordinary 4-bit one and stays just as close to the original model.
 
 ![574 hard questions: Needletail 457 right, the 5-bit file 458. 1,020 numbers copied from long texts: Needletail 905 right, the 5-bit file 859.](docs/assets/restomod/scores-en.png)
 
@@ -69,7 +69,7 @@ If the build stops in `amxtileintrin.h`, add `-DCMAKE_CUDA_FLAGS=-D_AMXTILEINTRI
 
 ```bash
 pip install -U huggingface_hub
-hf download coolthor/Needletail-35B-A3B-FTQ-GGUF Needletail-35B-A3B-FTQ.gguf --local-dir models
+hf download coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF Needletail-35B-A3B-FTQ.gguf --local-dir models
 hf download FIT17/Qwen4-35B-A3B-FTQ-GGUF ngram-Qwen4-35B-A3B-IQ4_NL.gguf mmproj-Qwen4-35B-A3B-BF16.gguf --local-dir models
 ```
 
@@ -85,7 +85,7 @@ build/bin/llama-server -m models/Needletail-35B-A3B-FTQ.gguf \
 
 Open <http://127.0.0.1:8080>, or point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`. Four requests can run at once and share the 262,144 tokens.
 
-`--ple` loads the model's n-gram table, a lookup table that stays in system memory. The two `--spec` flags let the model guess one token ahead with a small layer of its own (MTP). That makes it faster, and the answers scored the same in our tests. With one person on an RTX 5090, or one to four on a GX10, a [small draft model](https://huggingface.co/coolthor/Needletail-35B-A3B-FTQ-GGUF#optional-a-draft-model) is faster still.
+`--ple` loads the model's n-gram table, a lookup table that stays in system memory. The two `--spec` flags let the model guess one token ahead with a small layer of its own (MTP). That makes it faster, and the answers scored the same in our tests. With one person on an RTX 5090, or one to four on a GX10, a [small draft model](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF#optional-a-draft-model) is faster still.
 
 ## Fewer refusals
 
@@ -150,7 +150,7 @@ See **[docs/RTX20.md](docs/RTX20.md)** for how each of these works, how we measu
 - **If your card has 24 GB or more**, an ordinary 4-bit file of the same base model (about 20 GB) also fits and is less compressed. This one leaves more room for context and for several requests at once.
 - **On an RTX 5090, [NInfer](https://github.com/Neroued/ninfer) is faster**: 331 tokens per second for one person and 834 for four. Without guessing ahead, as in that test, this engine reaches 250 and 664. NInfer's model file is 34 GB.
 - **Don't count on it to find everything in a long text.** We gave it 170 texts of about 40,000 to 160,000 tokens, full of near-identical decoys, and asked it to copy out certain numbers. It got 905 of 1,020 right.
-- This is a heavily compressed model: the expert layers, 92% of its weights, are stored at 2 to 2.5 bits each. How close it stays to the original is on the [model page](https://huggingface.co/coolthor/Needletail-35B-A3B-FTQ-GGUF).
+- This is a heavily compressed model: the expert layers, 92% of its weights, are stored at 2 to 2.5 bits each. How close it stays to the original is on the [model page](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF).
 - There are no prebuilt binaries yet.
 
 ## License

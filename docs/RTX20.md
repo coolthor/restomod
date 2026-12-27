@@ -352,7 +352,7 @@ Reading took 3.1 s for 31,523 tokens, 13.1 s for 126,583 and 29.7 s for 254,416.
 
 ## Several users at once, and a smaller draft model (December 27, 2026)
 
-These numbers are for [Needletail](https://huggingface.co/coolthor/Needletail-35B-A3B-FTQ-GGUF), a 13.4 GB file with 2.5-bit experts, with uncensoring on. Total tokens per second, thinking off, no speculative decoding, 16 slots:
+These numbers are for [Needletail](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF), a 13.4 GB file with 2.5-bit experts, with uncensoring on. Total tokens per second, thinking off, no speculative decoding, 16 slots:
 
 | Users | 1 | 2 | 4 | 8 | 16 |
 |---|---:|---:|---:|---:|---:|
