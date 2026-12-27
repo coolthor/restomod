@@ -167,7 +167,7 @@ static __device__ __forceinline__ float glu(uint32_t op, float g, float u, float
  * W warps share the columns; every warp step covers 32 columns. M tokens are served per pass over the weights.
  * G * 32 is the largest number of pairs.
  */
-template<int NC, int W, int M, int MIN_BLOCKS, int G = 2>
+template<int NC, int W, int M, int MIN_BLOCKS, int G = 2, bool SINGLE = false>
 __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_kernel(
     Bank bg, Bank bu, const uint32_t *lut_src, uint32_t n_experts, uint32_t n_pairs, uint32_t top_k, uint32_t steps,
     bool share, const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s, const float *d_x, ptrdiff_t x_tok_s,
@@ -182,6 +182,11 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_kernel(
     wait_for_previous_kernel();
     allow_next_kernel();
 
+    if constexpr (SINGLE) {
+        share = false;
+        top_k = 8u;
+        steps = 4u;
+    }
     /* Every warp finds the pairs that use the same expert. */
     int32_t id;
     PairSet<G> mine;
@@ -207,10 +212,12 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_kernel(
         u0 = reinterpret_cast<const uint32_t *>(bu.payload + ptrdiff_t(id) * bu.payload_stride + size_t(tr) * bu.row_pitch) + skip;
     }
 
-    while (mine.any()) {
+    const float sg_row = SINGLE && valid ? bg.scales[ptrdiff_t(id) * bg.scales_stride + ptrdiff_t(row)] : 0.0f;
+    const float su_row = SINGLE && valid ? bu.scales[ptrdiff_t(id) * bu.scales_stride + ptrdiff_t(row)] : 0.0f;
+    while (SINGLE || mine.any()) {
         unsigned p[M]; /* the next M pairs */
         #pragma unroll
-        for (int j = 0; j < M; ++j) p[j] = mine.take();
+        for (int j = 0; j < M; ++j) p[j] = SINGLE ? me : mine.take();
         float cg[M], cu[M];
         #pragma unroll
         for (int j = 0; j < M; ++j) cg[j] = cu[j] = 0.0f;
@@ -266,12 +273,14 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_kernel(
                     float sg = 0.0f, su = 0.0f;
                     #pragma unroll
                     for (int k = 0; k < W; ++k) { sg += part[k][j][0][r]; su += part[k][j][1][r]; }
-                    v = glu(glu_op, sg * bg.scales[ptrdiff_t(id) * bg.scales_stride + ptrdiff_t(row)],
-                            su * bu.scales[ptrdiff_t(id) * bu.scales_stride + ptrdiff_t(row)], glu_alpha, glu_limit);
+                    const float gs = SINGLE ? sg_row : bg.scales[ptrdiff_t(id) * bg.scales_stride + ptrdiff_t(row)];
+                    const float us = SINGLE ? su_row : bu.scales[ptrdiff_t(id) * bu.scales_stride + ptrdiff_t(row)];
+                    v = glu(glu_op, sg * gs, su * us, glu_alpha, glu_limit);
                 }
                 d_y[ptrdiff_t(q / top_k) * y_tok_s + ptrdiff_t(q % top_k) * y_slot_s + ptrdiff_t(row)] = v;
             }
         }
+        if constexpr (SINGLE) break;
         if (mine.any()) __syncthreads();
     }
 }
@@ -545,7 +554,7 @@ __global__ void __launch_bounds__(R * 32, MIN_BLOCKS) moe_few_mat_jobs_kernel(
  * Block (tile row, token): 16 output rows of sum over the token's experts of probability * (down * x), plus residual.
  * The warps are dealt to the experts in turn, as in moe_gemv_h2_weighted_reduce_kernel; W is a multiple of top_k.
  */
-template<int NC, int W, int MIN_BLOCKS>
+template<int NC, int W, int MIN_BLOCKS, bool EARLY = false, bool SINGLE = false>
 __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_reduce_kernel(
     Bank bank, const uint32_t *lut_src, uint32_t n_experts, uint32_t top_k, uint32_t n_x_slots, uint32_t steps,
     const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s,
@@ -553,10 +562,13 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_reduce_kernel(
     const float *d_residual, ptrdiff_t res_row_s, float *d_y, ptrdiff_t y_row_s) {
     __shared__ uint4 lut_vec[LUT_N / 4u];
     __shared__ float part[W][16];
+    __shared__ float slot_scale[EARLY ? 8 : 1][16];
     __shared__ int32_t slot_id[W];
     __shared__ float slot_prob[W];
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, r = lane & 15u, half = lane >> 4;
     const unsigned tr = blockIdx.x, t = blockIdx.y, row = tr * 16u + r;
+    if constexpr (EARLY) top_k = 8u;
+    if constexpr (SINGLE) steps = 4u;
     const unsigned s = warp % top_k, ks = warp / top_k, n_ks = unsigned(W) / top_k;
     const uint32_t *lut = reinterpret_cast<const uint32_t *>(lut_vec);
 
@@ -567,6 +579,12 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_reduce_kernel(
     int32_t id = d_ids[ptrdiff_t(t) * ids_tok_s + ptrdiff_t(s) * ids_slot_s];
     const float prob = d_probs[ptrdiff_t(t) * probs_tok_s + ptrdiff_t(s) * probs_slot_s];
     if (uint32_t(id) >= n_experts || (__float_as_uint(prob) << 1u) == 0u) id = -1;
+    // Fetch all eight rows of scales while their warps work on the dot products.
+    float row_scale = 0.0f;
+    if constexpr (EARLY) {
+        if (ks == 0u && lane < 16u && id >= 0)
+            row_scale = bank.scales[ptrdiff_t(id) * bank.scales_stride + ptrdiff_t(row)];
+    }
     if (lane == 0u && ks == 0u) {
         slot_id[s] = id;
         slot_prob[s] = prob;
@@ -592,6 +610,9 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_reduce_kernel(
         }
         c += __shfl_xor_sync(0xffffffffu, c, 16);
     }
+    if constexpr (EARLY) {
+        if (ks == 0u && lane < 16u) slot_scale[s][r] = row_scale;
+    }
     if (lane < 16u) part[warp][r] = c;
     __syncthreads();
     if (tid < 16u) {
@@ -600,7 +621,7 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_reduce_kernel(
             if (slot_id[i] < 0) continue;
             double value = 0.0;
             for (unsigned k = i; k < unsigned(W); k += top_k) value += double(part[k][r]);
-            const float scale = bank.scales[ptrdiff_t(slot_id[i]) * bank.scales_stride + ptrdiff_t(row)];
+            const float scale = EARLY ? slot_scale[i][r] : bank.scales[ptrdiff_t(slot_id[i]) * bank.scales_stride + ptrdiff_t(row)];
             sum += value * (f32_to_f64_ieee(scale) * f32_to_f64_ieee(slot_prob[i]));
         }
         const double residual = d_residual ? f32_to_f64_ieee(d_residual[ptrdiff_t(t) * res_row_s + ptrdiff_t(row)]) : 0.0;
@@ -723,7 +744,10 @@ bool launch_glu(const ftq_cuda_ctx *ctx, const GluCall &c, cudaStream_t stream, 
             return;
         }
         /* many pairs: always shared, 4 tokens per pass (8 are not faster), 4 warps as there are more than enough blocks */
-        if (pairs > 128u) go(moe_few_glu_kernel<NC, 4, 4, 5, 8>, 4u);
+        if (ctx->prop.major >= 9 && c.n_tokens == 1u && c.top_k == 8u && u->cols == 2048u &&
+            warps == 16u && env_on("FTQ_MOE_FEW_SINGLE")) {
+            go(moe_few_glu_kernel<NC, 16, 1, 2, 2, true>, 16u);
+        } else if (pairs > 128u) go(moe_few_glu_kernel<NC, 4, 4, 5, 8>, 4u);
         else if (pairs > 64u) go(moe_few_glu_kernel<NC, 4, 4, 5, 4>, 4u);
         else if (warps >= 32u) go(moe_few_glu_kernel<NC, 32, 1, 1>, 32u);
         else if (warps >= 16u) {
@@ -782,7 +806,13 @@ bool launch_reduce(const ftq_cuda_ctx *ctx, const ReduceCall &c, cudaStream_t st
         };
         unsigned warps = units <= sms ? 32u : units <= sms * 2u ? 16u : 8u;
         if (const char *w_env = std::getenv("FTQ_MOE_FEW_REDUCE_WARPS")) warps = unsigned(std::atoi(w_env));
-        if (warps >= 32u) go(moe_few_reduce_kernel<NC, 32, 1>, 32u);
+        if (ctx->prop.major >= 9 && env_on("FTQ_MOE_FEW_EARLY_SCALE")) {
+            if (c.n_tokens == 1u && w->cols == 512u && warps == 32u && env_on("FTQ_MOE_FEW_SINGLE"))
+                go(moe_few_reduce_kernel<NC, 32, 1, true, true>, 32u);
+            else if (warps >= 32u) go(moe_few_reduce_kernel<NC, 32, 1, true>, 32u);
+            else if (warps >= 16u) go(moe_few_reduce_kernel<NC, 16, 2, true>, 16u);
+            else go(moe_few_reduce_kernel<NC, 8, 4, true>, 8u);
+        } else if (warps >= 32u) go(moe_few_reduce_kernel<NC, 32, 1>, 32u);
         else if (warps >= 16u) go(moe_few_reduce_kernel<NC, 16, 2>, 16u);
         else go(moe_few_reduce_kernel<NC, 8, 4>, 8u);
     });

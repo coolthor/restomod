@@ -23,7 +23,7 @@ These are for Needletail, our own 35B model in a 13.4 GB file. More about it [be
 | Reading a 130,000-token text | 56 s | 30 s | 7 s |
 | VRAM, image encoder included | 19.4 GiB | 19.5 GiB | 19.9 GiB |
 
-*Measured with the command in [Quick start](#quick-start) and thinking off. Speeds are averages over 12 prompts in English, Chinese and code, and on the RTX 5090 the median of three runs. They are from December 27, 2026 and the version before `e6`; writing speed changed little since. The reading times are for a single text and were measured on December 28 with `e6` (on the RTX 5090, the median of four runs). The 2080 Ti had a 200 W power limit (the reference spec is 250 W).*
+*Measured with the command in [Quick start](#quick-start) and thinking off. Speeds are averages over 12 prompts in English, Chinese and code, and on the RTX 5090 the median of three runs. They were measured on December 27, 2026 with version `e5`, and writing speed has changed little since. With `e7`, a single user on the RTX 5090 gets about 315 tok/s. The reading times are for a single document and were measured on December 28 with `e6` (on the RTX 5090, the median of four runs). The 2080 Ti had a 200 W power limit (the reference spec is 250 W).*
 
 ## The model: Needletail
 
@@ -131,6 +131,7 @@ Not refusing doesn't make an answer correct. On sensitive history it named the w
 - **Load balancer support.** It accepts the thinking controls and returns the error codes that balancers written for vLLM expect.
 - **Several users at once.** Expert kernels for small batches, sampling that runs once per step for everyone, and fewer rebuilt graphs. On the RTX 5090, 16 users together went from 851 to 1,246 tokens per second.
 - **Reading long texts.** Version `e6` has new kernels for long prompts and queues the next batch while the card is still working on the current one. The RTX 5090 and the GX10 now read about twice as fast, and a 130,000-token text on the RTX 2080 Ti takes 56 seconds instead of 67.
+- **Faster token generation.** Version `e7` cuts overhead in the expert, router and attention kernels on the RTX 5090. Without speculative decoding, a single user gets 270 tokens per second instead of 255, with exactly the same answers.
 - **The refusal switch** described above.
 
 See **[docs/RTX20.md](docs/RTX20.md)** for how each of these works, how we measured it, and what went wrong along the way. There is also a [blog post about the speed work](https://ai-muninn.com/en/blog/ftq-qwen4-35b-single-user-2080ti).

@@ -451,6 +451,32 @@ We also ran our 574 hard questions on the RTX 5090, with uncensoring off: 452 an
 
 Some of these kernels are adapted from other open-source work. [THIRD_PARTY.md](../THIRD_PARTY.md) has the credits.
 
+## Faster token generation on the RTX 5090 (December 28, 2026)
+
+Version `e7` shortens the step that writes the next token for each user. The commands and the model file stay the same.
+
+Total tokens per second on the RTX 5090, thinking off, no speculative decoding, 16 slots. We ran the two versions alternately, four times each, and took the medians:
+
+| Users | 1 | 4 | 16 |
+|---|---:|---:|---:|
+| `e6` | 255 | 664 | 1,212 |
+| **`e7`** | **270** | **685** | **1,241** |
+
+With MTP 1, as in the README command, one user went from 307 to 315. Four users stayed at about 640. With the draft model, one user went from 376 to 382.
+
+The card had been under load for a long time when we ran these, so compare them only with each other.
+
+| What changed | Off switch |
+|---|---|
+| **Expert scales.** Every row of an expert matrix has a scale factor. The kernel used to load the eight it needed one after another once the multiplications were done. It now loads them while the multiplications are still running. | `FTQ_MOE_FEW_EARLY_SCALE=0` |
+| **One token at a time.** With a single token per step, the expert kernels use a version with fixed loop lengths. | `FTQ_MOE_FEW_SINGLE=0` |
+| **Masked tokens in full attention.** When several users share the KV cache, their lists of earlier tokens are padded to the same length. The kernel now skips groups of 32 padded entries instead of computing them and throwing the result away. | `GGML_CUDA_FA_SKIP_MASKED=0` |
+| **Router.** The router now picks 8 of 256 experts with the card's built-in min/max instructions, which work across a group of threads. | `GGML_CUDA_TOPK_EIGHT=0` |
+
+All four need compute capability 9.0 or higher. The GX10 gains 1 to 3 percent. The RTX 2080 Ti runs the same code as before.
+
+**Same answers?** Exactly the same. We gave both versions the same tokens, with 1 to 16 users per step, and compared a checksum of every score the model produced. All of them matched on the RTX 5090 and on the GX10. On each of the three cards, `e7` also gave the same 30 test answers as `e6`.
+
 ## Not tested
 
 - Other RTX 20-series cards, or a stock 11 GB 2080 Ti. The basic setup, with the author's file and none of the additions, needs 11.8 GB for four slots. With one slot and 8,192 tokens of context (`-np 1 -c 8192`) it uses 10,154 MiB here, so it might fit on an 11 GB card, but we have not tried one. The faster setup is larger and probably won't fit.
