@@ -431,14 +431,15 @@ Most of the new kernels need compute capability 9.0 or higher, which the RTX 50 
 | **Linear attention.** The kernel works through a batch in two stages instead of token by token, and handles the operations around it in the same pass. | 9.0 and up, some parts on all | `GGML_CUDA_GDN_LONG=0`, `GGML_CUDA_GDN_LONG_MERGE=0`, `GGML_CUDA_CONV_LONG=0`, `GGML_CUDA_GT_LONG=0` |
 | **Sparse attention.** Faster scoring and picking of the 512 earlier pieces each token looks at. | all | `GGML_CUDA_QSA_SCORE=0`, `GGML_CUDA_TOP_K_PART=0`, `LLAMA_KPOOL_RANGES=0` |
 | **Hyper-connections and the shared expert.** Several steps joined into one, including the refusal switch. | 9.0 and up | `GGML_CUDA_HC_LONG=0`, `GGML_CUDA_HC_CAP=0`, `GGML_CUDA_SX_LONG=0` |
-| **16-bit intermediates.** While reading, values between the layers' operations stay in BF16, the type the model was trained in. | 9.0 and up | `LLAMA_READ_BF16=0` |
+| **16-bit intermediates.** While reading, values between the layers' operations stay in BF16, the type the model was trained in. The router and the experts read them directly. | 9.0 and up | `LLAMA_READ_BF16=0`, `LLAMA_READ_BF16_MOE=0` (experts only) |
+| **Lookup tables.** The rows of the token table and the n-gram dictionary go to the card packed and are unpacked there. | all | `LLAMA_READ_PACKED=0` |
 | **No waiting between batches.** The next batch is prepared and queued while the card is still working on the current one. | all | `GGML_SCHED_AHEAD=0` |
 
 **Switching between long conversations.** When a new conversation needs the slot, the engine first moves the old one to system memory. After a 260,107-token text that is 4 GB. On the RTX 5090 this took 1.5 to 7 seconds in four test runs, and 20 seconds in an earlier one, and the new question had to wait for it. The engine now copies in chunks through its pinned buffer with several CPU threads, which took 0.5 to 2.5 seconds in four runs. The saved bytes are identical. `GGML_CUDA_COPY_PIECES=0` turns it off.
 
 **Writing** changed little. We ran the two versions alternately on the RTX 5090, four times each, and took the medians. With MTP 1, one user went from 290 to 306 tokens per second, and four users went from 623 to 635 in total. Without speculation, 16 users went from 1,112 to 1,179 in total. The card was warmer than in the tables above, so compare these only with each other.
 
-**Same answers?** Not word for word, because the new kernels round differently. To see whether the model got worse, we fed it answers written by the original 16-bit model and counted how often it would have picked the same next word, at 27,130 positions:
+**Same answers?** Not word for word, because the new kernels round differently. To see whether the model got worse, we fed it answers written by the original 16-bit model and counted how often it would have picked the same next word, at 27,130 positions, with uncensoring off:
 
 | Same next word as the original | Before | Now |
 |---|---:|---:|
