@@ -27,7 +27,7 @@ Restomod 是改裝車的一種玩法：老車的外殼留著，裡面換上現�
 
 ## 搭配的模型：針尾雨燕
 
-[![針尾雨燕，壓到 13.4 GB 的 35B 模型](docs/assets/restomod/needletail.jpg)](https://huggingface.co/coolthor/Needletail-35B-A3B-FTQ-GGUF/blob/main/README.zh-TW.md)
+[![針尾雨燕，去審查的 35B 模型，壓到 13.4 GB](docs/assets/restomod/needletail.jpg)](https://huggingface.co/coolthor/Needletail-35B-A3B-FTQ-GGUF/blob/main/README.zh-TW.md)
 
 [針尾雨燕（Needletail）](https://huggingface.co/coolthor/Needletail-35B-A3B-FTQ-GGUF/blob/main/README.zh-TW.md)是我們替這個引擎做的模型，2026 年 12 月 28 日推出。這是我們做的去審查版本，以 Swift Qwen4-35B-A3B 為底，加強了台灣相關的訓練，名字來自台灣看得到的一種雨燕。檔案比一般 4-bit 檔小 39%，但跟原版模型接近的程度一樣。
 

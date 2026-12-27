@@ -27,7 +27,7 @@ These are for Needletail, our own 35B model in a 13.4 GB file. More about it [be
 
 ## The model: Needletail
 
-[![Needletail, a 35B model in a 13.4 GB file](docs/assets/restomod/needletail.jpg)](https://huggingface.co/coolthor/Needletail-35B-A3B-FTQ-GGUF)
+[![Needletail, an uncensored 35B model in a 13.4 GB file](docs/assets/restomod/needletail.jpg)](https://huggingface.co/coolthor/Needletail-35B-A3B-FTQ-GGUF)
 
 [Needletail](https://huggingface.co/coolthor/Needletail-35B-A3B-FTQ-GGUF) is the model we made for this engine, released on December 28, 2026. It's a small, uncensored version of Swift Qwen4-35B-A3B with extra training on facts about Taiwan, named after a swift that lives there. The file is 39% smaller than an ordinary 4-bit one and stays just as close to the original model.
 
