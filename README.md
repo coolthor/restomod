@@ -1,10 +1,20 @@
+![Restomod: a new engine for an old graphics card](docs/assets/restomod/banner.jpg)
+
 # Restomod 2080 Ti
 
-A restomod is an old car that keeps its body and gets a modern engine. This project does that for one graphics card: the RTX 2080 Ti from 2018, with its memory modded to 22 GB. The card stays as it is. We rework the inference engine until a current 35B model runs well on it, with images, tool calls and a 262,144-token context.
+**English** | [繁體中文](README.zh-TW.md)
+
+A restomod is an old car that keeps its body and gets a modern engine. This project does that for one graphics card: the RTX 2080 Ti from 2018, with its memory modded to 22 GB. We leave the card alone and rework the inference engine until a current 35B model runs well on it, with images, tool calls and a 262,144-token context.
 
 The same code and the same model file also run on an RTX 5090 and an ASUS GX10, which has the same chip as the DGX Spark.
 
-**New on December 28, 2026: [Needletail](https://huggingface.co/coolthor/Needletail-35B-A3B-FTQ-GGUF)**, our own 13.4 GB model. It is a small, uncensored version of Swift Qwen4-35B-A3B with extra training on Taiwan, and it's the file we now recommend for this engine.
+We're [ai-muninn](https://ai-muninn.com), from Taiwan, and we write about running AI on our own machines. Our own server at home answers with this engine on a 2080 Ti.
+
+## Results
+
+These are for Needletail, our own 35B model in a 13.4 GB file. More about it [below](#the-model-needletail).
+
+![One person and four people at once, in tokens per second. RTX 2080 Ti: 108 and 187. ASUS GX10: 83 and 182. RTX 5090: 295 and 663.](docs/assets/restomod/speed-en.png)
 
 | Needletail, 262,144 tokens of context | RTX 2080 Ti 22 GB (2018) | ASUS GX10 | RTX 5090 |
 |---|---:|---:|---:|
@@ -14,6 +24,16 @@ The same code and the same model file also run on an RTX 5090 and an ASUS GX10, 
 | VRAM, image encoder included | 19.4 GiB | 19.5 GiB | 19.9 GiB |
 
 *Measured on December 27, 2026 with the command in [Quick start](#quick-start) and thinking off. Speeds are averages over 12 prompts in English, Chinese and code; the RTX 5090 speeds are the median of three rounds. The 2080 Ti had a 200 W power limit (the reference spec is 250 W).*
+
+## The model: Needletail
+
+[![Needletail, a 35B model in a 13.4 GB file](docs/assets/restomod/needletail.jpg)](https://huggingface.co/coolthor/Needletail-35B-A3B-FTQ-GGUF)
+
+[Needletail](https://huggingface.co/coolthor/Needletail-35B-A3B-FTQ-GGUF) is the model we made for this engine, released on December 28, 2026. It's a small, uncensored version of Swift Qwen4-35B-A3B with extra training on facts about Taiwan, named after a swift that lives there. The file is 39% smaller than an ordinary 4-bit one and stays just as close to the original model.
+
+![574 hard questions: Needletail 457 right, the 5-bit file 458. 1,020 numbers copied from long texts: Needletail 905 right, the 5-bit file 859.](docs/assets/restomod/scores-en.png)
+
+The uncensoring is built in. We asked 24 sensitive questions that models tend to refuse, in three rounds, and Needletail refused none of them. With the uncensoring off, it refused 6 or 7 of the 24 in each round. [How it works and how to turn it off](#fewer-refusals)
 
 ## Whose work this is
 
