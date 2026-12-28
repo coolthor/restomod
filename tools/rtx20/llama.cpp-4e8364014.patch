@@ -12344,6 +12344,64 @@ index 1a427fa..7fa277d 100644
  
      for (int i = 0; i < 20; ++i) {
          for (int k : {1, 2, 3, 7, 15, 100, 500, 1023, 9999}) {
+diff --git a/tests/test-server-component.cpp b/tests/test-server-component.cpp
+index e14f414..89e6170 100644
+--- a/tests/test-server-component.cpp
++++ b/tests/test-server-component.cpp
+@@ -705,8 +705,53 @@ static void test_server_slot_sched_donor(testing & t) {
+     }
+ }
+ 
++static void test_server_slot_sched_prompts(testing & t) {
++    server_slot_sched sched;
++    auto order = [&](std::vector<server_prompt_reader> readers, int32_t n_free = 2048, bool long_waited = true) {
++        server_prompt_waits waits = { long_waited ? 1 : 0, 0 };
++        sched.order_prompts(readers, n_free, waits);
++        std::vector<int> ids;
++        for (const auto & r : readers) {
++            ids.push_back(r.id_slot);
++        }
++        return ids;
++    };
++
++    const server_prompt_reader long_one = { 3, 1, 8000, 2048, -1 };
++    const server_prompt_reader a = { 0, 2, 330, -1, -1 };
++    const server_prompt_reader b = { 1, 3, 330, -1, -1 };
++    const server_prompt_reader c = { 2, 4, 330, -1, -1 };
++    t.assert_true("one long and three short", order({ long_one, a, b, c }) == std::vector<int>({ 0, 1, 2, 3 }));
++    t.assert_true("short ones alone once", order({ long_one, a, b, c }, 2048, false) == std::vector<int>({ 0, 1, 2 }));
++    t.assert_true("nothing to leave out", order({ { 0, 8, 3000, -1, -1 }, long_one }, 2048, false) == std::vector<int>({ 3, 0 }));
++    t.assert_true("all long, oldest first", order({ { 0, 8, 3000, -1, -1 }, long_one }) == std::vector<int>({ 3, 0 }));
++    t.assert_true("new arrivals cannot take half plus one", order({ a, b, c, long_one }, 1979) == std::vector<int>({ 0, 1, 3, 2 }));
++    t.assert_true("one reader", order({ long_one }) == std::vector<int>({ 3 }));
++    t.assert_true("donor can reach its split", order({ long_one, { 0, 2, 9000, 4000, 4200 } }) == std::vector<int>({ 0, 3 }));
++    t.assert_true("unstarted donor may reuse past the split", order({ long_one, { 0, 2, 9000, -1, 200 } }) == std::vector<int>({ 3, 0 }));
++    t.assert_true("the last tokens go alone", order({ long_one, a, { 1, 3, 330, 326, -1 }, { 2, 4, 9000, 8996, -1 } }) == std::vector<int>({ 1, 2 }));
++    t.assert_true("next turn of a long conversation", order({ long_one, { 0, 2, 9000, 8800, -1 } }) == std::vector<int>({ 0, 3 }));
++    t.assert_true("only tails", order({ { 1, 3, 330, 326, -1 }, { 2, 4, 9000, 8996, -1 } }) == std::vector<int>({ 1, 2 }));
++
++    // short prompts and tails keep coming: the long prompt is read in every fourth step at least
++    server_prompt_waits waits;
++    int n_left_out = 0;
++    int n_left_out_max = 0;
++    for (int i = 0; i < 40; i++) {
++        std::vector<server_prompt_reader> readers = { long_one, a, { 1, 3, 330, i % 3 == 0 ? -1 : 326, -1 } };
++        sched.order_prompts(readers, 2048, waits);
++        const bool is_in = std::any_of(readers.begin(), readers.end(), [](const auto & r) { return r.id_slot == 3; });
++        n_left_out = is_in ? 0 : n_left_out + 1;
++        n_left_out_max = std::max(n_left_out_max, n_left_out);
++    }
++    t.assert_true("a long prompt always goes on", n_left_out_max > 0 && n_left_out_max <= 3);
++
++    t.assert_true("finish a long prompt's tail", order({ a, b, { 3, 1, 8000, 7400, -1 } }, 1200) == std::vector<int>({ 3, 0, 1 }));
++}
++
+ static void test_server_slot_sched(testing & t) {
+     t.test("donor", test_server_slot_sched_donor);
++    t.test("prompts", test_server_slot_sched_prompts);
+ }
+ 
+ //
 diff --git a/tools/server/server-common.cpp b/tools/server/server-common.cpp
 index 6ccf520..0b99a71 100644
 --- a/tools/server/server-common.cpp
@@ -12412,7 +12470,7 @@ index 6ccf520..0b99a71 100644
      cur.resize(n_logits);
      if (sampled_ids) {
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 7907794..65230e3 100644
+index 7907794..36f03c0 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -1,4 +1,5 @@
@@ -12653,7 +12711,86 @@ index 7907794..65230e3 100644
          // note: TTS slots bypass the shared batch entirely
          try {
              process_tts_slots();
-@@ -4184,6 +4286,7 @@ private:
+@@ -4056,6 +4158,78 @@ private:
+         });
+     }
+ 
++    // Tokens of its prompt that a request will find in its slot when it starts: the next turn of a
++    // conversation is short to read, however long its history is. -1 if there are none.
++    int32_t n_reusable(const server_slot & slot) const {
++        const auto & task = *slot.task;
++        const int32_t n_prefix = task.params.cache_prompt ? (int32_t) slot.prompt.tokens.get_common_prefix(task.tokens) : 0;
++        if (n_prefix == 0) {
++            return -1;
++        }
++        const auto pos_min = llama_memory_seq_pos_min(llama_get_memory(ctx_tgt), slot.id);
++        const auto reuse   = slot.prompt.get_reuse(n_prefix, n_prefix < task.n_tokens(), n_swa_reuse, pos_min);
++        return pos_min == -1 || reuse.n_past == 0 ? -1 : std::min(reuse.n_past, task.n_tokens() - 1);
++    }
++
++    server_prompt_waits prompt_waits;
++
++    // An empty order keeps the normal two passes (parents before children).
++    std::vector<server_slot *> prompt_order(int32_t n_free) {
++        static const int fair = [] {
++            const char * env = getenv("LLAMA_FAIR_PROMPT");
++            return env ? atoi(env) : 2;
++        }();
++        if (!fair || n_free <= 0 || slots.size() < 2) {
++            return {};
++        }
++
++        auto waits = prompt_waits;
++        prompt_waits = {};
++
++        std::vector<server_prompt_reader> readers;
++        server_slot * first = batch.slot_batched;
++        int64_t n_held = n_free;
++        for (auto & slot : slots) {
++            n_held += slot.is_processing() ? slot.prompt.n_tokens() : 0;
++            if (slot.state == SLOT_STATE_PREEMPTED) {
++                return {};
++            }
++            if (slot.state != SLOT_STATE_STARTED && slot.state != SLOT_STATE_PROCESSING_PROMPT) {
++                continue;
++            }
++            const auto & task = *slot.task;
++            if (task.type != SERVER_TASK_TYPE_COMPLETION || !slot.can_split() || task.is_parent() ||
++                task.is_child() || task.n_tokens_shared > 0 || task.tokens.n_media() > 0 ||
++                lora_all_alora(slot.lora) || (first && !first->can_batch_with(slot))) {
++                return {};
++            }
++
++            first = &slot;
++            const bool started = slot.state == SLOT_STATE_PROCESSING_PROMPT;
++            const int32_t done = started ? slot.prompt.n_tokens() : n_reusable(slot);
++            readers.push_back({ slot.id, task.id, task.n_tokens(), done, started ? slot.n_tokens_split : -1 });
++        }
++        if (readers.size() < 2) {
++            return {};
++        }
++
++        // A request that has not started still holds the cache of the last one in its slot, and nobody else can free it.
++        // Leave nobody out when the shared cache may run full.
++        if (params_base.kv_unified && n_held > (int64_t) llama_n_ctx(ctx_tgt)) {
++            waits = { 1, 2 };
++        } else if (fair == 1) {
++            waits.n_short = 1;
++        }
++
++        slot_sched.order_prompts(readers, n_free, waits);
++        prompt_waits = waits;
++        std::vector<server_slot *> order;
++        for (const auto & reader : readers) {
++            order.push_back(&slots[reader.id_slot]);
++        }
++        return order;
++    }
++
+     void pre_decode() {
+         start_waiting_slots();
+         // the recomputed tokens of a paused request are decoded by now, it goes on where it was
+@@ -4184,6 +4358,7 @@ private:
  
                      // stale candidates: a replay never reads them, a new draft refills them
                      slot.spec_draft_q.clear();
@@ -12661,7 +12798,7 @@ index 7907794..65230e3 100644
  
                      if (!slot.spec_draft.empty()) {
                          // we have a previous (partial) draft to reuse
-@@ -4214,6 +4317,7 @@ private:
+@@ -4214,6 +4389,7 @@ private:
                              /* .prompt   = */ &slot.spec_prompt,
                              /* .result   = */ &slot.spec_draft,
                              /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
@@ -12669,7 +12806,7 @@ index 7907794..65230e3 100644
                              /* .temp     = */ slot.task->params.sampling.temp,
                              /* .seed     = */ slot.task->params.sampling.seed,
                          };
-@@ -4226,9 +4330,37 @@ private:
+@@ -4226,9 +4402,37 @@ private:
  
          // generate the actual drafts (if any)
          if (!drafting.empty()) {
@@ -12707,7 +12844,7 @@ index 7907794..65230e3 100644
          }
  
          // make checkpoints if needed
-@@ -4263,6 +4395,7 @@ private:
+@@ -4263,6 +4467,7 @@ private:
                      //const int64_t t_start = ggml_time_us();
  
                      ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
@@ -12715,7 +12852,7 @@ index 7907794..65230e3 100644
  
                      //const int64_t t_total = ggml_time_us() - t_start;
                      //printf("checkpoint total: %f ms\n", t_total / 1000.0);
-@@ -4279,11 +4412,15 @@ private:
+@@ -4279,11 +4484,15 @@ private:
              }
          });
  
@@ -12731,7 +12868,34 @@ index 7907794..65230e3 100644
          // process in chunks of params.n_batch
          int32_t n_batch  = llama_n_batch(ctx_tgt);
          int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
-@@ -5095,12 +5232,16 @@ private:
+@@ -4295,7 +4504,8 @@ private:
+         if (params_base.cont_batching || batch.size() == 0) {
+             bool add_ok = true; // false means the batch is full, skip remaining slots
+ 
+-            iterate(slots, [&](server_slot & slot) {
++            auto order = prompt_order(n_batch - batch.size());
++            auto add_prompt = [&](server_slot & slot) {
+                 if (!add_ok || batch.size() >= n_batch) {
+                     return; // batch is full, skip remaining slots
+                 }
+@@ -4923,7 +5133,15 @@ private:
+                 if (!slot_batched) {
+                     slot_batched = &slot;
+                 }
+-            });
++            };
++            if (order.empty()) {
++                iterate(slots, add_prompt);
++            } else {
++                iterate(order, add_prompt);
++                if (batch.size() == 0) {
++                    iterate(slots, add_prompt); // all of them were refused, e.g. too long for the context
++                }
++            }
+         }
+     }
+ 
+@@ -5095,12 +5313,16 @@ private:
          // yield to the queue, so we can still handle metrics tasks while decoding
          // note: the sync is done here too, so that the wait is also covered by the yield
          int ret = 0;
@@ -12748,7 +12912,7 @@ index 7907794..65230e3 100644
  
          if (ret != 0) {
              // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
-@@ -5172,9 +5313,13 @@ private:
+@@ -5172,9 +5394,13 @@ private:
          //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
          if (spec) {
              bool ok = true;
@@ -12762,7 +12926,7 @@ index 7907794..65230e3 100644
  
              if (!ok) {
                  SRV_ERR("%s", "failed to process speculative batch\n");
-@@ -5302,6 +5447,7 @@ private:
+@@ -5302,6 +5528,7 @@ private:
              const int64_t t_now = ggml_time_us();
  
              slot.stats.n_gen += 1;
@@ -12770,7 +12934,7 @@ index 7907794..65230e3 100644
  
              if (slot.stats.n_gen == 1) {
                  slot.stats.update_prompt_last();
-@@ -5349,7 +5495,9 @@ private:
+@@ -5349,7 +5576,9 @@ private:
  
              // verify and try to accept the draft
              {
@@ -12780,7 +12944,7 @@ index 7907794..65230e3 100644
  
                  GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                  GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
-@@ -5373,6 +5521,7 @@ private:
+@@ -5373,6 +5602,7 @@ private:
                  }
  
                  GGML_ASSERT(accepted.size() >= 1);
@@ -12788,7 +12952,7 @@ index 7907794..65230e3 100644
  
                  const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
  
-@@ -5388,6 +5537,8 @@ private:
+@@ -5388,6 +5618,8 @@ private:
                              SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                          }
  
@@ -12797,7 +12961,7 @@ index 7907794..65230e3 100644
                          // partial acceptance is not supported by the context -> truncate the draft and restore the state
                          slot.spec_is_replay = true;
                          slot.spec_draft = std::move(accepted);
-@@ -5416,6 +5567,8 @@ private:
+@@ -5416,6 +5648,8 @@ private:
                  }
  
                  common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
@@ -12806,7 +12970,7 @@ index 7907794..65230e3 100644
  
                  slot.spec_draft = std::move(accepted);
              }
-@@ -5449,7 +5602,9 @@ private:
+@@ -5449,7 +5683,9 @@ private:
              slot.sampled = ids.back(); // last accepted token
              SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
  
@@ -12816,7 +12980,7 @@ index 7907794..65230e3 100644
  
              for (size_t i = 0; i < ids.size(); ++i) {
                  completion_token_output result;
-@@ -5478,6 +5633,8 @@ private:
+@@ -5478,6 +5714,8 @@ private:
  
              SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
          });
@@ -12825,7 +12989,7 @@ index 7907794..65230e3 100644
      }
  
      // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model
-@@ -6057,6 +6214,7 @@ static json get_res_model_info(const server_context_meta & meta) {
+@@ -6057,6 +6295,7 @@ static json get_res_model_info(const server_context_meta & meta) {
              meta.model_output_modalities)},
          {"created",  std::time(0)},
          {"owned_by", "llamacpp"},
@@ -12947,10 +13111,18 @@ index 2e3f628..8671171 100644
      std::function<bool(server_task &&, bool)> callback_new_task;
      std::function<void(void)>                 callback_update_slots;
 diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
-index 4c5b980..319b244 100644
+index 4c5b980..293e04a 100644
 --- a/tools/server/server-slot-sched.cpp
 +++ b/tools/server/server-slot-sched.cpp
-@@ -331,6 +331,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+@@ -10,6 +10,7 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <fstream>
++#include <functional>
+ #include <iterator>
+ #include <regex>
+ 
+@@ -331,6 +332,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
          return false;
      }
  
@@ -12958,7 +13130,7 @@ index 4c5b980..319b244 100644
      const auto checkpoints = select_checkpoints(state.prompt);
      const std::string name = make_name(compat, tokens.get_hash());
  
-@@ -350,7 +351,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+@@ -350,7 +352,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
      header.size_drft     = state.data.drft.size();
  
      for (const auto & ckpt : checkpoints) {
@@ -12967,7 +13139,7 @@ index 4c5b980..319b244 100644
      }
  
      const size_t size_file = sizeof(header) + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints;
-@@ -395,12 +396,12 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+@@ -395,12 +397,12 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
              ckpt_header.n_tokens  = ckpt->n_tokens;
              ckpt_header.pos_min   = ckpt->pos_min;
              ckpt_header.pos_max   = ckpt->pos_max;
@@ -12982,8 +13154,60 @@ index 4c5b980..319b244 100644
              write_bytes(out, ckpt->data_dft.data(), ckpt->data_dft.size());
              write_bytes(out, ckpt->data_spec.data(), ckpt->data_spec.size());
          }
+@@ -1131,6 +1133,51 @@ server_slot_donor server_slot_sched::select_donor(const std::vector<server_slot_
+     return ret;
+ }
+ 
++void server_slot_sched::order_prompts(std::vector<server_prompt_reader> & readers, int32_t n_free, server_prompt_waits & waits) const {
++    // A prompt stops 4 tokens before its end for a checkpoint. Read such tails in a step of their own:
++    // it takes a few milliseconds, together with a long prompt they would wait for another full batch.
++    const auto is_tail = [](const server_prompt_reader & r) { return r.n_done >= 0 && r.n_tokens - r.n_done <= 4; };
++    const auto n_tails = std::count_if(readers.begin(), readers.end(), is_tail);
++    if (n_tails > 0 && n_tails < (int64_t) readers.size() && waits.n_tail < 2) {
++        readers.erase(std::remove_if(readers.begin(), readers.end(), std::not_fn(is_tail)), readers.end());
++        waits.n_tail++;
++        return;
++    }
++
++    const int32_t half = n_free / 2;
++    const auto is_short = [half](const server_prompt_reader & r) { return r.remaining() <= half; };
++
++    // Keep arrival order in both queues. A new request can reuse a low slot id.
++    std::sort(readers.begin(), readers.end(), [&](const auto & a, const auto & b) {
++        return is_short(a) != is_short(b) ? is_short(a) : a.id_task < b.id_task;
++    });
++
++    const auto oldest_long = std::find_if_not(readers.begin(), readers.end(), is_short);
++    if (oldest_long == readers.end()) {
++        waits = {};
++        return;
++    }
++
++    // Allow whole short prompts to go first, but leave at least half for the oldest long one.
++    // If it stops early (e.g. for a checkpoint), the other readers can use the rest.
++    auto next = readers.begin();
++    int32_t left = half;
++    while (next != oldest_long && next->remaining() <= left) {
++        left -= next->remaining();
++        ++next;
++    }
++
++    // Short prompts alone take a fraction of the time of a full batch. The long ones wait for one such step at most.
++    if (next != readers.begin() && waits.n_short == 0) {
++        readers.erase(next, readers.end());
++        waits.n_short++;
++        return;
++    }
++
++    std::rotate(next, oldest_long, oldest_long + 1);
++    waits = {};
++}
++
+ // can the request of this slot be paused and recomputed later?
+ static bool can_preempt(const server_slot_info & slot) {
+     // an idle slot holds no request, and only plain completions are replayed: the other task types are stateless (embedding, rerank) or run their own decode loop (TTS, realtime)
 diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
-index 3b905ac..20cba6c 100644
+index 3b905ac..2d7e680 100644
 --- a/tools/server/server-slot-sched.h
 +++ b/tools/server/server-slot-sched.h
 @@ -47,7 +47,14 @@ struct server_prompt {
@@ -13001,6 +13225,46 @@ index 3b905ac..20cba6c 100644
          return server_prompt {
              tokens.clone(),
              checkpoints,
+@@ -257,6 +264,28 @@ struct server_slot_donor {
+     int32_t n_tokens = 0;
+ };
+ 
++// A ready text prompt. Before it starts, the slot may still hold an unrelated prompt.
++struct server_prompt_reader {
++    int id_slot;
++    int id_task;
++    int32_t n_tokens;
++    int32_t n_done; // tokens it does not have to read, -1 if none
++    int32_t n_split; // next donor boundary, -1 if none
++
++    int32_t remaining() const {
++        if (n_done < 0) {
++            return n_tokens;
++        }
++        return (n_split >= n_done ? n_split : n_tokens) - n_done;
++    }
++};
++
++// How often in a row readers were left out of a step. Bounded, so that a long prompt always goes on.
++struct server_prompt_waits {
++    int n_short = 0; // for short prompts, once at most
++    int n_tail  = 0; // for the last tokens of other prompts, twice at most
++};
++
+ // decides only, the caller applies the plan
+ struct server_slot_sched {
+     float slot_prompt_similarity = 0.0f;
+@@ -267,6 +296,10 @@ struct server_slot_sched {
+     // the memory can only be copied as a whole: the donor must end a batch exactly at the end of the shared tokens
+     bool donor_exact = false;
+ 
++    // n_free excludes the tokens already reserved for generation and drafts
++    // readers that are left out wait for the next step
++    void order_prompts(std::vector<server_prompt_reader> & readers, int32_t n_free, server_prompt_waits & waits) const;
++
+     // idle slots that lose the least by being reused: empty slots first, then the least recently used ones
+     std::vector<int> get_free_slots(const std::vector<server_slot_info> & slots, size_t n_slots_needed, int exclude_id_slot) const;
+ 
 diff --git a/tools/server/server-spec-depth.h b/tools/server/server-spec-depth.h
 new file mode 100644
 index 0000000..8b80e8e

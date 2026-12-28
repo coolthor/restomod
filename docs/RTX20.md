@@ -599,6 +599,51 @@ A shared prompt gives the same state as reading it again. We compared the target
 
 We also ran 103 test requests with tools, JSON schemas, thinking limits, streaming and cancellations against both versions on all three cards. Every reply followed its tool list, schema and limit. A separate test found one combination that fails in both versions: with Mirostat sampling, a required tool and the built-in guess, 1 of 24 answers ignored the tool.
 
+## Shorter waits behind long prompts (December 28, 2026)
+
+A long prompt from one user can hold up everyone else on the server. Through `e9`, a short question that arrived while the server was reading it could wait until almost the whole prompt was read, because the long prompt filled one batch after another. Version `e10` changes the order in which prompts are read. Batches stay as large as before, so the long prompt takes about the same time.
+
+**Short prompts go first.** Prompts that together fit into half of the free batch space (up to 1,024 tokens by default) get their own step before the long prompt's next batch. If the server can reuse part of a prompt from the slot's cache, only the rest counts, so a follow-up question is usually short even when the conversation is long.
+
+**The last four tokens get their own step.** When the server saves a checkpoint for a prompt, it stops four tokens before the end. Previously, those four tokens shared the next batch with the long prompt and had to wait for that entire batch.
+
+**Long prompts still get their turn.** A long prompt steps aside at most three times in a row. When the KV cache shared by all slots is nearly full, no prompt is held back, because the server might have to pause a request and read it again later.
+
+### Waiting time
+
+The table shows the seconds from sending a request to its first token, on a server with four slots. One user sends a new long prompt: 6,000 words on the RTX 2080 Ti and the GX10, and 30,000 words on the RTX 5090, which reads 6,000 words in 0.4 seconds. After 0.2 seconds, three others each send either a new 300-word prompt or a 60-word follow-up in a 3,000-word conversation. The rows for short requests show the slowest of the three. The rows for the long prompt come from the test with the 300-word prompts.
+
+| | | `e9` | `e10` |
+|---|---|---:|---:|
+| **RTX 2080 Ti**, MTP 1 | 300-word prompt | 2.73 | **1.09** |
+| | follow-up | 1.80 | **1.06** |
+| | the long prompt | 2.93 | 3.04 |
+| **GX10**, draft model | 300-word prompt | 1.35 | **0.43** |
+| | follow-up | 1.10 | **0.50** |
+| | the long prompt | 1.55 | 1.55 |
+| **RTX 5090**, draft model | 300-word prompt | 1.26 | **0.23** |
+| | follow-up | 0.43 | **0.27** |
+| | the long prompt | 1.67 | 1.57 |
+
+Each value is the median of three trials, averaged over two runs per version. On the GX10 we used builds of `e10` for both columns: five runs with the new order switched off and one with it on. In the [agent test](#agents), four agents take about as long as before: 41.3 seconds without the new order and 40.1 with it on the RTX 2080 Ti, 23.6 and 23.7 on the GX10, 9.7 and 9.5 on the RTX 5090.
+
+An answer that is already being written can still pause while the server reads a batch of the long prompt. The longest pause was 0.75 seconds on the RTX 2080 Ti and 0.39 on the GX10 (median of three trials). Smaller batches would shorten the pause, but they slow the agents down. When we limited each step to 512 prompt tokens on the RTX 2080 Ti, the pause dropped to 0.25 seconds, but four agents took 27 percent longer.
+
+### What changed
+
+| | Cards | Off switch |
+|---|---|---|
+| **Order of prompts.** As described above. It applies to ordinary text completions. While the server is reading a prompt with an image, an embedding request or a request for several completions (`n` above 1), it uses the old order. | all | `LLAMA_FAIR_PROMPT=0` |
+| **Experts for 16 users.** For steps with 16 tokens and eight experts per token, the expert kernels use bit masks instead of pairwise comparisons to group tokens that share experts, and they aim for ten blocks per SM instead of eight. With 16 users, the GX10 now writes 313 tokens per second instead of 304, and the RTX 5090 writes 1,302 instead of 1,274. | compute capability 12.x | `FTQ_MOE_MASK16=0`, `FTQ_MOE_JOBS16=8` |
+
+### Same answers?
+
+On the RTX 2080 Ti, the checksums of the logits match between `e9` and `e10` in all six combinations of users and tokens we tested, from 1 to 8 tokens per step.
+
+We also sent 103 test requests to both versions on the RTX 2080 Ti and the RTX 5090. On the GX10 we sent them to `e10` with the new order off and on. Every reply used only the tools it was given and kept to its schema and its thinking limit. Without speculation, 102 of the 103 answers were identical on both the RTX 2080 Ti and the RTX 5090. With MTP 1, 100 were identical on the RTX 2080 Ti and all 103 on the RTX 5090. With the draft model, answers can change from run to run even within one version: on both the GX10 and the RTX 5090, two runs of `e8` agreed on 72 of the 103 answers. With the new order, 73 answers stayed the same on the GX10 and 66 on the RTX 5090.
+
+When several prompts arrive together, `e10` splits them into steps differently. As with any change in batch size, the last digits of the logits can shift, which can change the wording of an answer.
+
 ## Not tested
 
 - Other RTX 20-series cards, or a stock 11 GB 2080 Ti. The basic setup, with the author's file and none of the additions, needs 11.8 GB for four slots. With one slot and 8,192 tokens of context (`-np 1 -c 8192`) it uses 10,154 MiB here, so it might fit on an 11 GB card, but we have not tried one. The faster setup is larger and probably won't fit.
