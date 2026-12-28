@@ -14,13 +14,13 @@ We're [ai-muninn](https://ai-muninn.com), from Taiwan, and we write about runnin
 
 These are for Needletail, our own 35B model in a 13.4 GB file. More about it [below](#the-model-needletail).
 
-![One person and four people at once, in tokens per second. RTX 2080 Ti: 117 and 196. ASUS GX10: 88 and 201. RTX 5090: 352 and 722.](docs/assets/restomod/speed-en.png)
+![Tokens per second. RTX 2080 Ti: writing for one person 117, for four people combined 196, reading a long text 2,300. ASUS GX10: 88, 201, 4,300. RTX 5090: 352, 722, 17,600.](docs/assets/restomod/speed-en.png)
 
 | Needletail, 262,144 tokens of context | RTX 2080 Ti 22 GB (2018) | ASUS GX10 | RTX 5090 |
 |---|---:|---:|---:|
 | One person | 117 tok/s | 88 tok/s | 352 tok/s |
 | Four people at once, combined | 196 tok/s | 201 tok/s | 722 tok/s |
-| Reading a 130,000-token text | 56 s | 30 s | 7 s |
+| Reading a 130,000-token text (prefill) | 56 s (2,300 tok/s) | 30 s (4,300 tok/s) | 7 s (17,600 tok/s) |
 | VRAM, image encoder included | 19.4 GiB | 19.5 GiB | 19.9 GiB |
 
 *Measured on December 28, 2026 with version `e9`, using the command in [Quick start](#quick-start) with thinking off. Speeds are averages over 12 prompts in English, Chinese and code. The RTX 5090 figures are the median of three runs; the others are the average of two. The reading times are for a single document. The 2080 Ti had a 200 W power limit (the reference spec is 250 W).*
