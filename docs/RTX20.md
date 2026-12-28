@@ -477,6 +477,49 @@ All four need compute capability 9.0 or higher. The GX10 gains 1 to 3 percent. T
 
 **Same answers?** Exactly the same. We gave both versions the same tokens, with 1 to 16 users per step, and compared a checksum of every score the model produced. All of them matched on the RTX 5090 and on the GX10. On each of the three cards, `e7` also gave the same 30 test answers as `e6`.
 
+## Less waiting between steps (December 28, 2026)
+
+With one user, a step on the RTX 5090 now takes about 3 ms, so the time between steps matters. The card has to hand over the new token, and the server has to send the next inputs before the card can start again. Version `e8` shortens that wait. The commands and the model file stay the same.
+
+Total tokens per second on the RTX 5090, thinking off. We ran the versions in the order old, new, new, old and averaged the two runs of each:
+
+| Users | `e7` | `e8` |
+|---|---:|---:|
+| 1, no speculation | 269 | **295** |
+| 4, no speculation | 662 | **714** |
+| 16, no speculation | 1,200 | **1,246** |
+| 1, MTP 1 | 314 | **348** |
+| 4, MTP 1 | 649 | **698** |
+| 1, draft model | 380 | **414** |
+
+The GX10 gains 2 to 3 percent with MTP 1. On the RTX 2080 Ti the difference is too small to measure.
+
+We also re-ran the README benchmarks with `e8`. Total tokens per second:
+
+| Users | 1 | 2 | 4 |
+|---|---:|---:|---:|
+| RTX 5090, MTP 1 (median of three rounds) | 345 | 517 | 697 |
+| RTX 5090, draft model (median of four rounds) | 416 | 510 | 619 |
+| GX10, MTP 1 (average of two rounds) | 87 | 134 | 193 |
+| GX10, draft model (average of two rounds) | 132 | 167 | 211 |
+
+| What changed | Cards | Off switch |
+|---|---|---|
+| **Inputs.** Each step needs about 15 small inputs, and each one used to be copied to the card separately. They now go over together, and one kernel puts them in place. | 9.0 and up | `GGML_CUDA_PACK_INPUTS=0` |
+| **Results.** The chosen tokens are written straight to system memory instead of waiting for a separate copy. | 9.0 and up | `GGML_CUDA_STORE_OUTPUT=0` |
+| **Launches.** With one user, the engine launches the recorded CUDA graph in 3 chunks instead of 11. | 9.0 and up | `GGML_CUDA_GRAPH_CHUNK_SIZE=512` |
+| **New recordings.** As a conversation grows, the graph sometimes changes size. The engine now records the new graph right away. Before, it ran a step or two kernel by kernel first. | 9.0 and up | `GGML_CUDA_RECAPTURE_DECODE=0` |
+| **Server thread.** After every step, the server used to wake a second thread to ask whether a new request had come in. It now wakes that thread only when one has. | all | `LLAMA_SERVER_LAZY_YIELD=0` |
+| **Checkpoints.** The engine prepares the memory for a checkpoint while the card is still working on the previous step. | all, on Linux | `LLAMA_STATE_TOUCH=0` |
+
+**Same answers?** Yes. We compared the old and the new version in three ways:
+
+- With the same tokens as input, every score the model produced had the same checksum on the RTX 5090, with 1 to 16 users per step.
+- On all three cards, the same 30 test prompts got the same 30 answers.
+- We also sent 57 kinds of requests, both streaming and non-streaming. They covered stop words, length limits, tool calls, JSON output, and cancelled requests. The full responses matched, apart from the fix below.
+
+**Fixed: empty token probabilities.** With `-bs`, a request with `logprobs` or `n_probs` could come back without any probabilities once the server had handled other requests. This affected earlier versions too. The text of those answers was right.
+
 ## Not tested
 
 - Other RTX 20-series cards, or a stock 11 GB 2080 Ti. The basic setup, with the author's file and none of the additions, needs 11.8 GB for four slots. With one slot and 8,192 tokens of context (`-np 1 -c 8192`) it uses 10,154 MiB here, so it might fit on an 11 GB card, but we have not tried one. The faster setup is larger and probably won't fit.
