@@ -72,8 +72,58 @@ __device__ __forceinline__ uint64_t block_inclusive_scan_256_u64(
     return ((warp - 1u < 8u) ? sm_warp[warp - 1u] : 0ull) + val;
 }
 
+/* The rows of x as they come: F32, or the upper halves of F32 (BF16) */
+struct PrepF32 {
+    using row_t = const float *;
+    static constexpr unsigned VEC_ALIGN = 15u;
+    static __device__ __forceinline__ float4 vec(row_t x, size_t i) { return reinterpret_cast<const float4 *>(x)[i]; }
+    static __device__ __forceinline__ float one(row_t x, size_t i) { return x[i]; }
+};
+struct PrepBf16 {
+    using row_t = const uint16_t *;
+    static constexpr unsigned VEC_ALIGN = 7u;
+    static __device__ __forceinline__ float4 vec(row_t x, size_t i) {
+        const uint2 v = reinterpret_cast<const uint2 *>(x)[i];
+        return make_float4(__uint_as_float(v.x << 16), __uint_as_float(v.x & 0xFFFF0000u), __uint_as_float(v.y << 16), __uint_as_float(v.y & 0xFFFF0000u));
+    }
+    static __device__ __forceinline__ float one(row_t x, size_t i) { return __uint_as_float(uint32_t(x[i]) << 16); }
+};
+
+/* The other blocks of the planner prepare independent rows, four values per thread.
+ * The maximum of unsigned magnitudes also detects any NaN, including one in a different warp. */
+template<class X, unsigned Cols>
+__device__ __forceinline__ void moe_prepare_rows(const void *x, unsigned rows, int8_t *qx, float *scales) {
+    constexpr unsigned RowThreads = Cols / 4u, RowWarps = RowThreads / 32u;
+    __shared__ unsigned maxima[32];
+    const unsigned tid = threadIdx.x, lane = tid % 32u, warp = tid / 32u;
+    const unsigned row = (blockIdx.x - 1u) * (1024u / RowThreads) + tid / RowThreads;
+    const unsigned col = tid % RowThreads;
+    const size_t i = size_t(row) * RowThreads + col;
+    const float4 v = row < rows ? X::vec(static_cast<typename X::row_t>(x), i) : make_float4(0, 0, 0, 0);
+    unsigned m = max_f32_abs_bits(max_f32_abs_bits(max_f32_abs_bits(max_f32_abs_bits(0u, v.x), v.y), v.z), v.w);
+    #pragma unroll
+    for (int d = 16; d; d >>= 1) m = max_u32_bits(m, __shfl_xor_sync(full, m, d));
+    if (lane == 0u) maxima[warp] = m;
+    __syncthreads();
+    if (row >= rows) return;
+    m = lane < RowWarps ? maxima[warp / RowWarps * RowWarps + lane] : 0u;
+    #pragma unroll
+    for (int d = RowWarps / 2; d; d >>= 1) m = max_u32_bits(m, __shfl_xor_sync(full, m, d));
+    m = __shfl_sync(full, m, 0);
+    const bool nan = m > 0x7f800000u;
+    const float amax = __uint_as_float(m);
+    if (col == 0u) scales[row] = nan ? __uint_as_float(0x7fc00000u) : sym_i8_scale_from_amax(amax);
+    char4 q{};
+    if (!nan) {
+        q = make_char4(quantize_sym_i8(v.x, amax), quantize_sym_i8(v.y, amax),
+                       quantize_sym_i8(v.z, amax), quantize_sym_i8(v.w, amax));
+    }
+    reinterpret_cast<char4 *>(qx)[i] = q;
+}
+
 /* Fast single-CTA histogram + parallel exclusive scan + pair scatter + tile emission for max_slots <= 1024.
  * One block of 256 threads, or of 1,024 when there are many pairs. The scans use the first 256 threads. */
+template<unsigned Cols>
 __global__ void __launch_bounds__(1024) moe_plan_tiles_small_kernel(
     uint32_t n_pairs, uint32_t top_k, uint32_t max_slots, uint32_t n_logical_experts, uint32_t mma_tile_m,
     const int32_t *d_ids, ptrdiff_t ids_slot_stride, ptrdiff_t ids_tok_stride,
@@ -82,7 +132,15 @@ __global__ void __launch_bounds__(1024) moe_plan_tiles_small_kernel(
     bool want_w8a8, bool allow_f16_mma, bool all_w8_fast, bool all_f16_fast,
     uint8_t *d_slot_bucket,
     uint32_t *d_pair_ids, uint32_t *d_pair_slots,
-    MoeTileDesc *d_tiles, uint32_t *d_bucket_begin, uint32_t *d_bucket_count, uint32_t *d_num_valid) {
+    MoeTileDesc *d_tiles, uint32_t *d_bucket_begin, uint32_t *d_bucket_count, uint32_t *d_num_valid,
+    const void *x, unsigned rows, int8_t *qx, float *scales) {
+    if constexpr (Cols != 0u) {
+        if (blockIdx.x != 0u) {
+            if constexpr (Cols == 512u) moe_prepare_rows<PrepF32, 512u>(x, rows, qx, scales);
+            else moe_prepare_rows<PrepBf16, 2048u>(x, rows, qx, scales);
+            return;
+        }
+    }
     __shared__ uint32_t sm_counts[1024];
     __shared__ uint32_t sm_offs[1024];
     __shared__ uint32_t sm_tile_offs[1024];
@@ -468,23 +526,6 @@ __global__ void __launch_bounds__(256) moe_prep_unique_f16_fused_kernel(
         __syncthreads();
     }
 }
-
-/* The rows of x as they come: F32, or the upper halves of F32 (BF16) */
-struct PrepF32 {
-    using row_t = const float *;
-    static constexpr unsigned VEC_ALIGN = 15u;
-    static __device__ __forceinline__ float4 vec(row_t x, size_t i) { return reinterpret_cast<const float4 *>(x)[i]; }
-    static __device__ __forceinline__ float one(row_t x, size_t i) { return x[i]; }
-};
-struct PrepBf16 {
-    using row_t = const uint16_t *;
-    static constexpr unsigned VEC_ALIGN = 7u;
-    static __device__ __forceinline__ float4 vec(row_t x, size_t i) {
-        const uint2 v = reinterpret_cast<const uint2 *>(x)[i];
-        return make_float4(__uint_as_float(v.x << 16), __uint_as_float(v.x & 0xFFFF0000u), __uint_as_float(v.y << 16), __uint_as_float(v.y & 0xFFFF0000u));
-    }
-    static __device__ __forceinline__ float one(row_t x, size_t i) { return __uint_as_float(uint32_t(x[i]) << 16); }
-};
 
 template<class X>
 __global__ void __launch_bounds__(256) moe_prep_unique_i8_kernel(
@@ -1448,7 +1489,7 @@ ftq_status run_moe_grouped_dispatch(
     const uint32_t *d_pair_ids, const uint32_t *d_pair_slots,
     uint8_t *work_cursor, size_t x_pre_aligned, size_t qx_aligned, size_t xsc_aligned,
     size_t x16_aligned, size_t f16_sc_aligned, size_t f16_inv_aligned,
-    size_t y_rot_aligned, unsigned k_pad32,
+    size_t y_rot_aligned, unsigned k_pad32, bool prepared,
     const MoePrefillFastGlu *glu, bool *glu_handled, const MoePrefillFastSum *sum, cudaStream_t stream) {
     float *d_x_rot_f32 = x_pre_aligned ? reinterpret_cast<float *>(work_cursor) : nullptr; work_cursor += x_pre_aligned;
     int8_t *d_qx = qx_aligned ? reinterpret_cast<int8_t *>(work_cursor) : nullptr; work_cursor += qx_aligned;
@@ -1498,7 +1539,7 @@ ftq_status run_moe_grouped_dispatch(
         const ptrdiff_t u_x_tok_s = use_shared_rot_in ? (ptrdiff_t(n_x_slots) * ptrdiff_t(tbl->pc_max)) : x_token_stride;
         const uint64_t n_u64 = uint64_t(n_tokens) * uint64_t(n_x_slots);
         const unsigned u_blocks = unsigned(std::min<uint64_t>(n_u64, 262144ull));
-        if (want_w8a8) {
+        if (want_w8a8 && !prepared) {
             if (glu && glu->x_bf16) {
                 moe_prep_unique_i8_kernel<PrepBf16><<<dim3(u_blocks), gemv_threads, 0, stream>>>(
                     d_bucket_count, n_tokens, n_x_slots, reinterpret_cast<const uint16_t *>(u_x), u_x_slot_s, u_x_tok_s, eff_cols, k_pad32, d_qx, d_xsc);
@@ -1717,15 +1758,29 @@ ftq_status moe_grouped_prefill(
         sum.n_logical_experts = n_logical_experts;
     }
 
+    bool prepared = false;
     if (!large_slots) {
         /* FTQ_MOE_PLAN_WIDE=0: 256 threads for any number of pairs */
         static const bool plan_wide = []() { const char *v = std::getenv("FTQ_MOE_PLAN_WIDE"); return !v || v[0] != '0'; }();
-        moe_plan_tiles_small_kernel<<<1u, plan_wide && n_pairs > 4096u ? 1024u : 256u, 0, stream>>>(
-            n_pairs, top_k, tbl->max_slots, n_logical_experts, mma_tile_m,
-            d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p,
-            tbl->d_slot_w8a8_ok.p, tbl->d_slot_fp16_mma_ok.p,
-            want_w8a8, allow_f16_mma, all_w8_fast, all_f16_fast,
-            d_slot_bucket, d_pair_ids, d_pair_slots, d_tiles, d_bucket_begin, d_bucket_count, d_num_valid);
+        static const bool combine = []() { const char *v = std::getenv("FTQ_MOE_PLAN_PREP"); return !v || v[0] != '0'; }();
+        const bool fast = combine && plan_wide && ctx->prop.major >= 9 && all_w8_fast && !tbl->has_rot_in &&
+                          n_tokens >= 1024u && n_tokens <= 8192u && top_k == 8u && k_pad32 == tbl->cols &&
+                          (reinterpret_cast<uintptr_t>(d_x) & 15u) == 0u && x_tok_s == ptrdiff_t(n_x_slots) * tbl->cols;
+        auto plan = [&](auto width) {
+            constexpr unsigned cols = decltype(width)::value;
+            const unsigned blocks = cols ? 1u + unsigned((n_unique_x * cols + 4095u) / 4096u) : 1u;
+            moe_plan_tiles_small_kernel<cols><<<blocks, plan_wide && n_pairs > 4096u ? 1024u : 256u, 0, stream>>>(
+                n_pairs, top_k, tbl->max_slots, n_logical_experts, mma_tile_m,
+                d_ids, ids_slot_s, ids_tok_s, d_expert_to_slot, tbl->d_slot_valid.p,
+                tbl->d_slot_w8a8_ok.p, tbl->d_slot_fp16_mma_ok.p,
+                want_w8a8, allow_f16_mma, all_w8_fast, all_f16_fast,
+                d_slot_bucket, d_pair_ids, d_pair_slots, d_tiles, d_bucket_begin, d_bucket_count, d_num_valid,
+                d_x, unsigned(n_unique_x), reinterpret_cast<int8_t *>(cur), reinterpret_cast<float *>(cur + qx_aligned));
+            prepared = cols != 0u;
+        };
+        if (fast && sum_in && tbl->cols == 512u && n_x_slots == 8u && x_slot_s == 512) plan(std::integral_constant<unsigned, 512>{});
+        else if (fast && glu && glu->x_bf16 && tbl->cols == 2048u && n_x_slots == 1u) plan(std::integral_constant<unsigned, 2048>{});
+        else plan(std::integral_constant<unsigned, 0>{});
     } else {
         uint32_t *d_cnt = d_lg_aux;
         uint32_t *d_offs = d_lg_aux + tbl->max_slots;
@@ -1749,7 +1804,7 @@ ftq_status moe_grouped_prefill(
         want_w8a8, need_f16_mma, need_simt, d_tiles, d_bucket_begin, d_bucket_count,
         d_num_valid, d_slot_bucket, d_pair_ids, d_pair_slots,
         cur, x_pre_aligned, qx_aligned, xsc_aligned, x16_aligned, f16_sc_aligned, f16_inv_aligned,
-        y_rot_aligned, k_pad32, glu, glu_handled, sum_in ? &sum : nullptr, stream));
+        y_rot_aligned, k_pad32, prepared, glu, glu_handled, sum_in ? &sum : nullptr, stream));
 
     if (!glu && !sum_in && !skip_missing) {
         const unsigned z_blocks = std::max<unsigned>(1u, std::min<unsigned>(n_pairs, uint32_t(ctx->sm_count) * 2u));

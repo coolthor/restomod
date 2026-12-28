@@ -520,6 +520,85 @@ We also re-ran the README benchmarks with `e8`. Total tokens per second:
 
 **Fixed: empty token probabilities.** With `-bs`, a request with `logprobs` or `n_probs` could come back without any probabilities once the server had handled other requests. This affected earlier versions too. The text of those answers was right.
 
+## Faster for agents (December 28, 2026)
+
+Agents send a list of tools with almost every request. Many limit how long the model may think, and several often start from the same long system prompt. Our speed tests had none of that. When we went through four days of requests to our own server, 96 percent had tools or a thinking limit. Version `e9` fixes three things that slowed those requests down, and one that could stop them for good. The commands and the model file stay the same.
+
+**Sampling stays on the GPU.** Through `e8`, a tool list or a thinking limit moved sampling to the CPU: at every step the server copied the scores of all 248,320 tokens to the host and picked the next token there. In `e9` the GPU samples the token and the CPU checks it against the grammar. If the grammar rejects it, the CPU samples again from the full scores.
+
+**Prompt sharing now works with speculation.** The server could already copy the start of a prompt from one request to another, but only with speculation off. Now it also works with the built-in guess (MTP) and with the draft model.
+
+**Checkpoints are written in the background.** A checkpoint holds 66 MB of linear attention state, and writing one used to pause every other request. The server now copies it to one of two spare buffers on the GPU and moves it to the host while the next steps run. The two buffers take about 140 MB of GPU memory.
+
+**Fixed: two requests could wait for each other forever.** A request that copies the start of its prompt from another one could end up waiting for tokens the other had already replaced, while the other waited for the copy to happen. We ran into it with 16 agents on the RTX 5090. Versions up to `e8` have the bug as well when speculation is off, so please update if you serve three or more requests at a time. `tools/rtx20/wait_test.py` reproduces it with three requests.
+
+### Agents
+
+We simulated coding agents with ten tools, a shared system prompt of about 8,000 tokens and eight turns each. The table shows the seconds until the last agent finished:
+
+| | Agents | `e8` | `e9` |
+|---|---:|---:|---:|
+| **RTX 2080 Ti**, MTP 1 | 1 | 14.3 | 13.5 |
+| | 4 | 55.7 | **40.9** |
+| **GX10**, draft model | 1 | 10.4 | 7.7 |
+| | 4 | 36.0 | **25.6** |
+| **RTX 5090**, draft model | 1 | 3.5 | 3.4 |
+| | 4 | 14.7 | **11.1** |
+| **RTX 5090**, no speculation | 16 | 48.9 | **42.0** |
+
+Because the answers are sampled, their length varies from run to run. The single-agent runs varied the most. Each figure is the average of four to six sessions per version. The exception is `e8` with 16 agents: one of its four sessions hung, so that figure is the average of the other three.
+
+### Tokens per second
+
+Combined output speed of all users, with thinking off. For the rows labeled "with a thinking limit", the requests had a limit and no tools. Thinking stays off there too, but in `e8` the limit alone was enough to move sampling to the CPU. We ran the versions in the order old, new, new, old and averaged the runs of each, two per version and four for the RTX 5090 with MTP 1. The RTX 5090 slows down as it warms up, so compare the figures within a row, not with other tables on this page.
+
+| | Users | `e8` | `e9` |
+|---|---:|---:|---:|
+| **RTX 2080 Ti**, MTP 1 | 1 | 107 | **117** |
+| | 4 | 184 | **195** |
+| with ten tools | 1 | 94 | **102** |
+| | 4 | 145 | **156** |
+| with a thinking limit | 1 | 105 | **117** |
+| | 4 | 173 | **194** |
+| **RTX 5090**, no speculation | 1 | 299 | 298 |
+| | 4 | 708 | 702 |
+| | 16 | 1,163 | 1,197 |
+| with ten tools | 1 | 278 | **286** |
+| | 4 | 578 | **625** |
+| | 16 | 849 | **1,003** |
+| with a thinking limit | 16 | 1,008 | **1,271** |
+| **RTX 5090**, MTP 1 | 1 | 348 | 353 |
+| **RTX 5090**, draft model | 1 | 410 | **423** |
+| | 4 | 626 | **719** |
+| with ten tools | 1 | 329 | **365** |
+| | 4 | 526 | **619** |
+| **GX10**, draft model | 1 | 130 | 132 |
+| | 4 | 214 | **228** |
+| with ten tools | 1 | 111 | **115** |
+| | 4 | 166 | **188** |
+
+### What changed
+
+| | Cards | Off switch |
+|---|---|---|
+| **Tools, grammars and thinking limits.** Sampling on the GPU, as described above. | all | `LLAMA_SAMPLE_CONSTRAINED=0` |
+| **Shared prompts with speculation.** The second request gets its own copy of the linear attention state and shares the attention cache. | all | `LLAMA_SHARE_PROMPT_GUESS=0` |
+| **Checkpoints in the background.** Two spare buffers. If both are busy, the server writes the checkpoint the old way. | all | `LLAMA_CHECKPOINT_BACKGROUND=0` |
+| **Checking guesses for several users.** The expert kernels for small batches used to run only when each request added one token per step. They now also run when each request adds a few guessed tokens. | compute capability 9.0+ | `LLAMA_MOE_FEW_GUESS=0` |
+| **Fixed sizes on the RTX 2080 Ti.** The kernels for the experts, the hyper-connections, the shared expert and the linear attention have versions with fixed loop lengths for one and two tokens. The expert kernels take up to eight tokens in one pass over the weights. | RTX 20 series | `FTQ_TI_GLU=0`, `FTQ_TI_DOWN=0`, `FTQ_TI_FIXED_GLU=0`, `GGML_CUDA_TI_FIXED_Q8=0` |
+| **Packed inputs on the RTX 2080 Ti.** The inputs of a step go to the card in one packet. `e8` did this only on newer cards. | RTX 20 series | `GGML_CUDA_PACK_INPUTS=0` |
+| **Reading long prompts.** Each block of the sparse attention kernel computes one complete tile of the output. The lists of selected tokens and their masks are written in one pass, and the plan for the experts is made while their inputs are converted. Without speculation, the RTX 5090 now reads a 130,000-token prompt in 5.7 seconds instead of 6.0. | compute capability 9.0+ | `GGML_CUDA_QSA_WHOLE=0`, `GGML_CUDA_QSA_ROWS=0`, `FTQ_MOE_PLAN_PREP=0` |
+
+### Same answers?
+
+On the RTX 2080 Ti the checksums of the scores match between `e8` and `e9` in all eight shapes we tested, from 1 to 8 tokens per step. On the RTX 5090 they match for short prompts when each request adds one token per step. When several requests check guesses together, or when the model reads a long prompt, `e9` adds the numbers in a different order. The last digits change, so the same prompt can get a different answer than with `e8`.
+
+To see whether that costs quality, we compared each version against a 5-bit file of the same model at 640 positions of a 130,000-token document. The mean KL divergence from the 5-bit file was 0.262 with `e8` and 0.256 with `e9` in the first 320 positions, and 0.165 and 0.168 in the 320 positions after token 122,880. As a yardstick, we changed only the order of additions in three other kernels, and that moved it by up to 0.016. In a second test the model had to find 300 numbers in 50 long documents. In two runs each, `e8` got 263 and 266 right, and `e9` got 271 and 266.
+
+A shared prompt gives the same state as reading it again. We compared the target, draft and guesser states byte by byte in 18 tests and found no differences.
+
+We also ran 103 test requests with tools, JSON schemas, thinking limits, streaming and cancellations against both versions on all three cards. Every reply followed its tool list, schema and limit. A separate test found one combination that fails in both versions: with Mirostat sampling, a required tool and the built-in guess, 1 of 24 answers ignored the tool.
+
 ## Not tested
 
 - Other RTX 20-series cards, or a stock 11 GB 2080 Ti. The basic setup, with the author's file and none of the additions, needs 11.8 GB for four slots. With one slot and 8,192 tokens of context (`-np 1 -c 8192`) it uses 10,154 MiB here, so it might fit on an 11 GB card, but we have not tried one. The faster setup is larger and probably won't fit.

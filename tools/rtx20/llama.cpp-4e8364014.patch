@@ -41,7 +41,7 @@ index 6420652..9bd682c 100644
  
      return msgs;
 diff --git a/common/common.cpp b/common/common.cpp
-index 7fd7cb1..f5e7b5c 100644
+index 7fd7cb1..586ef33 100644
 --- a/common/common.cpp
 +++ b/common/common.cpp
 @@ -26,6 +26,9 @@
@@ -95,7 +95,27 @@ index 7fd7cb1..f5e7b5c 100644
          llama_memory_clear(llama_get_memory(lctx), true);
          llama_synchronize(lctx);
          llama_perf_context_reset(lctx);
-@@ -2907,6 +2927,124 @@ void common_prompt_checkpoint::clear() {
+@@ -2889,11 +2909,11 @@ bool common_prompt_batch_decode(
+ }
+ 
+ size_t common_prompt_checkpoint::size() const {
+-    return data_tgt.size() + data_dft.size() + data_spec.size();
++    return (pending_tgt.valid() ? pending_size : data_tgt.size()) + data_dft.size() + data_spec.size();
+ }
+ 
+ bool common_prompt_checkpoint::empty() const {
+-    return data_tgt.empty();
++    return !pending_tgt.valid() && data_tgt.empty();
+ }
+ 
+ void common_prompt_checkpoint::clear() {
+@@ -2902,11 +2922,129 @@ void common_prompt_checkpoint::clear() {
+     pos_min = 0;
+     pos_max = 0;
+ 
+-    data_tgt.clear();
++    clear_tgt();
+     data_dft.clear();
      data_spec.clear();
  }
  
@@ -220,11 +240,60 @@ index 7fd7cb1..f5e7b5c 100644
  void common_prompt_checkpoint::update_pos(
          int64_t n_tokens,
          llama_pos pos_min,
+@@ -2926,6 +3064,7 @@ void common_prompt_checkpoint::update_tgt(
+ 
+     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
+ 
++    pending_tgt = {};
+     data_tgt.resize(ckpt_size);
+ 
+     const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
+@@ -2960,12 +3099,13 @@ bool common_prompt_checkpoint::load_tgt(
+         return true;
+     }
+ 
+-    if (data_tgt.empty()) {
++    const auto & data = target();
++    if (data.empty()) {
+         return true;
+     }
+ 
+-    const size_t n = llama_state_seq_set_data_ext(ctx, data_tgt.data(), data_tgt.size(), seq_id, flags);
+-    return n == data_tgt.size();
++    const size_t n = llama_state_seq_set_data_ext(ctx, data.data(), data.size(), seq_id, flags);
++    return n == data.size();
+ }
+ 
+ bool common_prompt_checkpoint::load_dft(
+@@ -2985,6 +3125,7 @@ bool common_prompt_checkpoint::load_dft(
+ }
+ 
+ void common_prompt_checkpoint::clear_tgt() {
++    pending_tgt = {};
+     data_tgt.clear();
+ }
+ 
 diff --git a/common/common.h b/common/common.h
-index 57c1e6f..b6e9d18 100644
+index 57c1e6f..1ddba44 100644
 --- a/common/common.h
 +++ b/common/common.h
-@@ -1361,6 +1361,14 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
+@@ -10,6 +10,7 @@
+ 
+ #include <array>
+ #include <list>
++#include <future>
+ #include <set>
+ #include <sstream>
+ #include <string>
+@@ -307,6 +308,7 @@ struct common_params_sampling {
+     bool                      reasoning_control = false;       // create the budget sampler on demand so reasoning can be ended at runtime
+ 
+     bool backend_sampling = false;
++    bool backend_constrained = false; // keep it with a grammar or a reasoning budget. The caller has to call common_sampler_prepare()
+ 
+     // print the parameters into a string
+     std::string print() const;
+@@ -1361,6 +1363,14 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
  // prompt utils
  //
  
@@ -239,7 +308,7 @@ index 57c1e6f..b6e9d18 100644
  // leave default-inserted elements uninitialized; callers must fill them before use
  template <typename T>
  struct common_no_init_allocator : std::allocator<T> {
-@@ -1384,6 +1392,14 @@ struct common_no_init_allocator : std::allocator<T> {
+@@ -1384,6 +1394,14 @@ struct common_no_init_allocator : std::allocator<T> {
      void deallocate(T * p, size_t n) {
          munmap(p, n * sizeof(T));
      }
@@ -254,11 +323,97 @@ index 57c1e6f..b6e9d18 100644
  #endif
  };
  
+@@ -1399,6 +1417,13 @@ struct common_prompt_checkpoint {
+     llama_pos pos_min;
+     llama_pos pos_max;
+ 
++    std::shared_future<common_state_data> pending_tgt;
++    size_t pending_size = 0;
++
++    const common_state_data & target() const {
++        return pending_tgt.valid() ? pending_tgt.get() : data_tgt;
++    }
++
+     common_state_data data_tgt;
+     common_state_data data_dft;
+ 
+diff --git a/common/reasoning-budget.cpp b/common/reasoning-budget.cpp
+index ac2cd26..0286d0b 100644
+--- a/common/reasoning-budget.cpp
++++ b/common/reasoning-budget.cpp
+@@ -293,6 +293,14 @@ const llama_tokens * common_reasoning_budget_get_end_match(const struct llama_sa
+     return &ctx->end_matcher.seqs[ctx->end_match];
+ }
+ 
++llama_token common_reasoning_budget_get_forced(const struct llama_sampler * smpl) {
++    if (!smpl) {
++        return LLAMA_TOKEN_NULL;
++    }
++    const auto * ctx = (const common_reasoning_budget_ctx *) smpl->ctx;
++    return ctx->state == REASONING_BUDGET_FORCING && ctx->force_pos < ctx->forced_tokens.size() ? ctx->forced_tokens[ctx->force_pos] : LLAMA_TOKEN_NULL;
++}
++
+ bool common_reasoning_budget_force(struct llama_sampler * smpl) {
+     if (!smpl) {
+         return false;
+diff --git a/common/reasoning-budget.h b/common/reasoning-budget.h
+index 1b89a04..324c87e 100644
+--- a/common/reasoning-budget.h
++++ b/common/reasoning-budget.h
+@@ -47,6 +47,9 @@ common_reasoning_budget_state common_reasoning_budget_get_state(const struct lla
+ // was recorded. Cleared when a new start sequence re-arms the sampler.
+ const llama_tokens * common_reasoning_budget_get_end_match(const struct llama_sampler * smpl);
+ 
++// The token that the sampler allows in the FORCING state, LLAMA_TOKEN_NULL: any
++llama_token common_reasoning_budget_get_forced(const struct llama_sampler * smpl);
++
+ // Manually transition the reasoning budget sampler into the FORCING state.
+ // Returns true if the transition occurred.
+ bool common_reasoning_budget_force(struct llama_sampler * smpl);
 diff --git a/common/sampling.cpp b/common/sampling.cpp
-index 078bfd9..7c92cc2 100644
+index 078bfd9..ccf5b4f 100644
 --- a/common/sampling.cpp
 +++ b/common/sampling.cpp
-@@ -188,6 +188,30 @@ std::string common_params_sampling::print() const {
+@@ -115,6 +115,7 @@ struct common_sampler {
+     struct llama_sampler * grmr;
+     struct llama_sampler * rbudget;
+     struct llama_sampler * chain;
++    struct llama_sampler * chain_cpu; // for tokens that the grammar refused after the backend picked them. nullptr: not used
+ 
+     ring_buffer<llama_token> prev;
+ 
+@@ -125,15 +126,18 @@ struct common_sampler {
+     // for rejection sampling; independent of the draft, or the target distribution is not preserved
+     std::mt19937 rng;
+ 
++    bool raw = false; // common_sampler_prepare() requested the raw logits for the current batch
++
+     void reset() {
+         prev.clear();
+ 
+         llama_sampler_reset(chain);
++        llama_sampler_reset(chain_cpu);
+     }
+ 
+-    void set_logits(struct llama_context * ctx, int idx) {
+-        const float *       sampled_probs  = llama_get_sampled_probs_ith     (ctx, idx);
+-        const float *       sampled_logits = llama_get_sampled_logits_ith    (ctx, idx);
++    void set_logits(struct llama_context * ctx, int idx, bool use_raw = false) {
++        const float *       sampled_probs  = use_raw ? nullptr : llama_get_sampled_probs_ith (ctx, idx);
++        const float *       sampled_logits = use_raw ? nullptr : llama_get_sampled_logits_ith(ctx, idx);
+         const llama_token * sampled_ids    = llama_get_sampled_candidates_ith(ctx, idx);
+ 
+         const llama_model * model = llama_get_model(ctx);
+@@ -154,7 +158,7 @@ struct common_sampler {
+                 cur[i] = llama_token_data{sampled_ids[i], sampled_logits[i], 0.0f};
+             }
+         } else {
+-            const auto * logits = llama_get_logits_ith(ctx, idx);
++            const auto * logits = use_raw ? llama_get_raw_logits_ith(ctx, idx) : llama_get_logits_ith(ctx, idx);
+             GGML_ASSERT(logits != nullptr);
+             cur.resize(n_vocab);
+             for (llama_token token_id = 0; token_id < n_vocab; token_id++) {
+@@ -188,6 +192,135 @@ std::string common_params_sampling::print() const {
      return std::string(result);
  }
  
@@ -286,30 +441,488 @@ index 078bfd9..7c92cc2 100644
 +    return 0;
 +}
 +
- struct common_sampler * common_sampler_init(
-         const struct llama_model * model,
-         struct common_params_sampling & params) {
-@@ -390,6 +414,9 @@ struct common_sampler * common_sampler_init(
-                     samplers.push_back(llama_sampler_init_infill(vocab));
-                     break;
-                 case COMMON_SAMPLER_TYPE_PENALTIES:
++// the samplers without the grammar and the reasoning budget
++static llama_sampler * build_chain(const llama_vocab * vocab, const common_params_sampling & params, llama_sampler_chain_params lparams, uint32_t seed) {
++    llama_sampler * chain = llama_sampler_chain_init(lparams);
++
++    std::vector<llama_sampler *> samplers;
++
++    // logit bias: user biases + model suppress tokens (-INFINITY)
++    {
++        std::vector<llama_logit_bias> merged = params.logit_bias;
++
++        int32_t n_suppress = 0;
++        const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
++        for (int32_t i = 0; i < n_suppress; ++i) {
++            merged.push_back({ suppress[i], -INFINITY });
++        }
++
++        if (!merged.empty()) {
++            samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
++        }
++    }
++
++    if (params.mirostat == 0) {
++
++        bool use_adaptive_p = false; // see below
++
++        for (const auto & cnstr : params.samplers) {
++            switch (cnstr) {
++                case COMMON_SAMPLER_TYPE_DRY:
++                    {
++                        std::vector<const char *> c_breakers;
++                        c_breakers.reserve(params.dry_sequence_breakers.size());
++                        for (const auto & str : params.dry_sequence_breakers) {
++                            c_breakers.push_back(str.c_str());
++                        }
++                        samplers.push_back(llama_sampler_init_dry(vocab, params.dry_multiplier, params.dry_base, params.dry_allowed_length, params.dry_penalty_last_n, c_breakers.data(), c_breakers.size()));
++                    }
++                    break;
++                case COMMON_SAMPLER_TYPE_TOP_K:
++                    samplers.push_back(llama_sampler_init_top_k(params.top_k));
++                    break;
++                case COMMON_SAMPLER_TYPE_TOP_P:
++                    samplers.push_back(llama_sampler_init_top_p(params.top_p, params.min_keep));
++                    break;
++                case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
++                    samplers.push_back(llama_sampler_init_top_n_sigma(params.top_n_sigma));
++                    break;
++                case COMMON_SAMPLER_TYPE_MIN_P:
++                    samplers.push_back(llama_sampler_init_min_p(params.min_p, params.min_keep));
++                    break;
++                case COMMON_SAMPLER_TYPE_XTC:
++                    samplers.push_back(llama_sampler_init_xtc(params.xtc_probability, params.xtc_threshold, params.min_keep, seed));
++                    break;
++                case COMMON_SAMPLER_TYPE_TYPICAL_P:
++                    samplers.push_back(llama_sampler_init_typical(params.typ_p, params.min_keep));
++                    break;
++                case COMMON_SAMPLER_TYPE_TEMPERATURE:
++                    samplers.push_back(llama_sampler_init_temp_ext(params.temp, params.dynatemp_range, params.dynatemp_exponent));
++                    break;
++                case COMMON_SAMPLER_TYPE_INFILL:
++                    samplers.push_back(llama_sampler_init_infill(vocab));
++                    break;
++                case COMMON_SAMPLER_TYPE_PENALTIES:
 +                    if (const int32_t k = penalties_prefilter_top_k(params); k > 0) {
 +                        samplers.push_back(llama_sampler_init_top_k(k));
 +                    }
-                     samplers.push_back(llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), params.penalty_last_n, params.penalty_repeat, params.penalty_freq, params.penalty_present));
++                    samplers.push_back(llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), params.penalty_last_n, params.penalty_repeat, params.penalty_freq, params.penalty_present));
++                    break;
++                case COMMON_SAMPLER_TYPE_ADAPTIVE_P:
++                    // the `adaptive-p` sampler is like `dist` and `mirostat` in that it selects
++                    // a single token, so we will add `dist` at the end of the chain by default,
++                    // unless the user specifically included `adaptive-p`. we set this flag here
++                    // so we know to add the sampler at the very end.
++                    use_adaptive_p = true;
++                    break;
++                default:
++                    GGML_ASSERT(false && "unknown sampler type");
++            }
++        }
++        if (use_adaptive_p) {
++            // only if user explicitly included adaptive-p sampler
++            samplers.push_back(llama_sampler_init_adaptive_p(params.adaptive_target, params.adaptive_decay, seed));
++        } else {
++            // Keep distribution sampling when callers request probabilities.
++            const bool greedy = params.n_probs == 0 && !params.samplers.empty() &&
++                ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
++                 (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
++            samplers.push_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist(seed));
++        }
++    } else if (params.mirostat == 1) {
++        samplers.push_back(llama_sampler_init_temp(params.temp));
++        samplers.push_back(llama_sampler_init_mirostat(llama_vocab_n_tokens(vocab), seed, params.mirostat_tau, params.mirostat_eta, 100));
++    } else if (params.mirostat == 2) {
++        samplers.push_back(llama_sampler_init_temp(params.temp));
++        samplers.push_back(llama_sampler_init_mirostat_v2(seed, params.mirostat_tau, params.mirostat_eta));
++    } else {
++        GGML_ASSERT(false && "unknown mirostat version");
++    }
++
++    for (auto * smpl : samplers) {
++        llama_sampler_chain_add(chain, smpl);
++    }
++
++    return chain;
++}
++
+ struct common_sampler * common_sampler_init(
+         const struct llama_model * model,
+         struct common_params_sampling & params) {
+@@ -216,9 +349,6 @@ struct common_sampler * common_sampler_init(
+ 
+     llama_sampler * grmr = nullptr;
+     llama_sampler * rbudget = nullptr;
+-    llama_sampler * chain = llama_sampler_chain_init(lparams);
+-
+-    std::vector<llama_sampler *> samplers;
+ 
+     const std::string & grammar_str = common_grammar_value(params.grammar);
+     if (grammar_str.compare(0, 11, "%llguidance") == 0) {
+@@ -334,106 +464,24 @@ struct common_sampler * common_sampler_init(
+         }
+     }
+ 
+-    // logit bias: user biases + model suppress tokens (-INFINITY)
+-    {
+-        std::vector<llama_logit_bias> merged = params.logit_bias;
++    llama_sampler * chain = build_chain(vocab, params, lparams, params.seed);
+ 
+-        int32_t n_suppress = 0;
+-        const llama_token * suppress = llama_vocab_get_suppress_tokens(vocab, &n_suppress);
+-        for (int32_t i = 0; i < n_suppress; ++i) {
+-            merged.push_back({ suppress[i], -INFINITY });
+-        }
+-
+-        if (!merged.empty()) {
+-            samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
+-        }
++    // The backend leaves out what it runs itself when the chain is applied on the CPU, so refused tokens need a chain of their own
++    llama_sampler * chain_cpu = nullptr;
++    // Mirostat and adaptive-p change their state with every draw, so a second draw has to come from the same chain
++    const bool draw_has_state = params.mirostat != 0 || params.adaptive_target >= 0.0f;
++    if ((grmr || rbudget) && params.backend_sampling && params.backend_constrained && !draw_has_state) {
++        const uint32_t seed = llama_sampler_get_seed(chain);
++        chain_cpu = build_chain(vocab, params, lparams, seed == LLAMA_DEFAULT_SEED ? seed : seed ^ 0x5851f42du);
+     }
+ 
+-    if (params.mirostat == 0) {
+-
+-        bool use_adaptive_p = false; // see below
+-
+-        for (const auto & cnstr : params.samplers) {
+-            switch (cnstr) {
+-                case COMMON_SAMPLER_TYPE_DRY:
+-                    {
+-                        std::vector<const char *> c_breakers;
+-                        c_breakers.reserve(params.dry_sequence_breakers.size());
+-                        for (const auto & str : params.dry_sequence_breakers) {
+-                            c_breakers.push_back(str.c_str());
+-                        }
+-                        samplers.push_back(llama_sampler_init_dry(vocab, params.dry_multiplier, params.dry_base, params.dry_allowed_length, params.dry_penalty_last_n, c_breakers.data(), c_breakers.size()));
+-                    }
+-                    break;
+-                case COMMON_SAMPLER_TYPE_TOP_K:
+-                    samplers.push_back(llama_sampler_init_top_k(params.top_k));
+-                    break;
+-                case COMMON_SAMPLER_TYPE_TOP_P:
+-                    samplers.push_back(llama_sampler_init_top_p(params.top_p, params.min_keep));
+-                    break;
+-                case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+-                    samplers.push_back(llama_sampler_init_top_n_sigma(params.top_n_sigma));
+-                    break;
+-                case COMMON_SAMPLER_TYPE_MIN_P:
+-                    samplers.push_back(llama_sampler_init_min_p(params.min_p, params.min_keep));
+-                    break;
+-                case COMMON_SAMPLER_TYPE_XTC:
+-                    samplers.push_back(llama_sampler_init_xtc(params.xtc_probability, params.xtc_threshold, params.min_keep, params.seed));
+-                    break;
+-                case COMMON_SAMPLER_TYPE_TYPICAL_P:
+-                    samplers.push_back(llama_sampler_init_typical(params.typ_p, params.min_keep));
+-                    break;
+-                case COMMON_SAMPLER_TYPE_TEMPERATURE:
+-                    samplers.push_back(llama_sampler_init_temp_ext(params.temp, params.dynatemp_range, params.dynatemp_exponent));
+-                    break;
+-                case COMMON_SAMPLER_TYPE_INFILL:
+-                    samplers.push_back(llama_sampler_init_infill(vocab));
+-                    break;
+-                case COMMON_SAMPLER_TYPE_PENALTIES:
+-                    samplers.push_back(llama_sampler_init_penalties(llama_vocab_n_tokens(vocab), params.penalty_last_n, params.penalty_repeat, params.penalty_freq, params.penalty_present));
+-                    break;
+-                case COMMON_SAMPLER_TYPE_ADAPTIVE_P:
+-                    // the `adaptive-p` sampler is like `dist` and `mirostat` in that it selects
+-                    // a single token, so we will add `dist` at the end of the chain by default,
+-                    // unless the user specifically included `adaptive-p`. we set this flag here
+-                    // so we know to add the sampler at the very end.
+-                    use_adaptive_p = true;
+-                    break;
+-                default:
+-                    GGML_ASSERT(false && "unknown sampler type");
+-            }
+-        }
+-        if (use_adaptive_p) {
+-            // only if user explicitly included adaptive-p sampler
+-            samplers.push_back(llama_sampler_init_adaptive_p(params.adaptive_target, params.adaptive_decay, params.seed));
+-        } else {
+-            // Keep distribution sampling when callers request probabilities.
+-            const bool greedy = params.n_probs == 0 && !params.samplers.empty() &&
+-                ((params.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && params.temp == 0.0f && params.dynatemp_range == 0.0f) ||
+-                 (params.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && params.top_k == 1));
+-            samplers.push_back(greedy ? llama_sampler_init_greedy() : llama_sampler_init_dist(params.seed));
+-        }
+-    } else if (params.mirostat == 1) {
+-        samplers.push_back(llama_sampler_init_temp(params.temp));
+-        samplers.push_back(llama_sampler_init_mirostat(llama_vocab_n_tokens(vocab), params.seed, params.mirostat_tau, params.mirostat_eta, 100));
+-    } else if (params.mirostat == 2) {
+-        samplers.push_back(llama_sampler_init_temp(params.temp));
+-        samplers.push_back(llama_sampler_init_mirostat_v2(params.seed, params.mirostat_tau, params.mirostat_eta));
+-    } else {
+-        GGML_ASSERT(false && "unknown mirostat version");
+-    }
+-
+-    for (auto * smpl : samplers) {
+-        llama_sampler_chain_add(chain, smpl);
+-    }
+-
+-    if (grmr && params.backend_sampling) {
++    if (grmr && params.backend_sampling && !chain_cpu) {
+         LOG_WRN("%s: backend sampling is not compatible with grammar, disabling\n", __func__);
+ 
+         params.backend_sampling = false;
+     }
+ 
+-    if (rbudget && params.backend_sampling) {
++    if (rbudget && params.backend_sampling && !chain_cpu) {
+         LOG_WRN("%s: backend sampling is not compatible with reasoning budget, disabling\n", __func__);
+ 
+         params.backend_sampling = false;
+@@ -444,6 +492,7 @@ struct common_sampler * common_sampler_init(
+         /* .grmr    = */ grmr,
+         /* .rbudget = */ rbudget,
+         /* .chain   = */ chain,
++        /* .chain_cpu = */ chain_cpu,
+         /* .prev    = */ ring_buffer<llama_token>(std::max(32, params.n_prev)),
+         /* .cur     = */ {},
+         /* .cur_p   = */ {},
+@@ -462,6 +511,7 @@ void common_sampler_free(struct common_sampler * gsmpl) {
+     llama_sampler_free(gsmpl->grmr);
+     llama_sampler_free(gsmpl->rbudget);
+     llama_sampler_free(gsmpl->chain);
++    llama_sampler_free(gsmpl->chain_cpu);
+ 
+     delete gsmpl;
+ }
+@@ -481,6 +531,22 @@ static bool grammar_should_apply(struct common_sampler * gsmpl) {
+     return true;
+ }
+ 
++// whether the grammar may refuse the next token
++static bool grammar_is_active(struct common_sampler * gsmpl) {
++    return grammar_should_apply(gsmpl) && !llama_sampler_grammar_is_waiting(gsmpl->grmr);
++}
++
++// Whether the results of the current batch are no use for the next token: the backend picked it before the grammar became active
++// and the raw logits are not there, so the token has to come from the next batch
++static bool grammar_needs_new_batch(struct common_sampler * gsmpl) {
++    return gsmpl->chain_cpu && !gsmpl->raw && grammar_is_active(gsmpl);
++}
++
++void common_sampler_prepare(struct common_sampler * gsmpl, struct llama_context * ctx, llama_seq_id seq_id, bool all_rows) {
++    gsmpl->raw = gsmpl->chain_cpu && gsmpl->grmr && (all_rows || grammar_is_active(gsmpl));
++    llama_set_raw_logits(ctx, seq_id, gsmpl->raw);
++}
++
+ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, bool is_generated) {
+     if (!gsmpl) {
+         return;
+@@ -511,6 +577,9 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
+     }
+ 
+     llama_sampler_accept(gsmpl->chain, token);
++    if (gsmpl->chain_cpu) {
++        llama_sampler_accept(gsmpl->chain_cpu, token);
++    }
+ 
+     gsmpl->prev.push_back(token);
+ }
+@@ -529,10 +598,12 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
+         /* .grmr    = */ llama_sampler_clone(gsmpl->grmr),
+         /* .rbudget = */ llama_sampler_clone(gsmpl->rbudget),
+         /* .chain   = */ llama_sampler_clone(gsmpl->chain),
++        /* .chain_cpu = */ llama_sampler_clone(gsmpl->chain_cpu),
+         /* .prev    = */ gsmpl->prev,
+         /* .cur     = */ gsmpl->cur,
+         /* .cur_p   = */ gsmpl->cur_p,
+         /* .rng     = */ gsmpl->rng,
++        /* .raw     = */ gsmpl->raw,
+     };
+ }
+ 
+@@ -543,10 +614,14 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+ 
+     GGML_ASSERT((src->grmr == nullptr) == (dst->grmr == nullptr));
+     GGML_ASSERT((src->rbudget == nullptr) == (dst->rbudget == nullptr));
++    GGML_ASSERT((src->chain_cpu == nullptr) == (dst->chain_cpu == nullptr));
+ 
+     llama_sampler_copy(src->grmr,    dst->grmr);
+     llama_sampler_copy(src->rbudget, dst->rbudget);
+     llama_sampler_copy(src->chain,   dst->chain);
++    if (src->chain_cpu) {
++        llama_sampler_copy(src->chain_cpu, dst->chain_cpu);
++    }
+ 
+     dst->params     = src->params;
+     dst->prev       = src->prev;
+@@ -554,6 +629,7 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
+     dst->cur_p      = src->cur_p;
+     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
+     dst->rng        = src->rng;
++    dst->raw        = src->raw;
+     dst->t_total_us = src->t_total_us;
+ }
+ 
+@@ -611,31 +687,55 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
+     return gsmpl->chain;
+ }
+ 
++static bool grammar_allows(struct common_sampler * gsmpl, llama_token id) {
++    llama_token_data       single_token_data       = { id, 1.0f, 0.0f };
++    llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
++
++    llama_sampler_apply(gsmpl->grmr, &single_token_data_array);
++
++    return single_token_data_array.data[0].logit != -INFINITY;
++}
++
+ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
+     llama_synchronize(ctx);
+ 
+     // start measuring sampling time after the llama_context synchronization in order to not measure any ongoing async operations
+     const auto tm = gsmpl->tm();
+ 
+-    llama_token id = LLAMA_TOKEN_NULL;
+-
+     auto & grmr  = gsmpl->grmr;
+     auto & rbudget = gsmpl->rbudget;
+     auto & chain = gsmpl->chain;
+     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+ 
+-    gsmpl->set_logits(ctx, idx);
++    llama_token id = llama_get_sampled_token_ith(ctx, idx);
+ 
+-    // Check if a backend sampler has already sampled a token in which case we
+-    // return that token id directly.
+-    {
+-        id = llama_get_sampled_token_ith(ctx, idx);
++    // the backend ran the whole chain or its first part, so its candidates are not the whole vocabulary
++    const bool on_backend = id != LLAMA_TOKEN_NULL || llama_get_sampled_logits_ith(ctx, idx) != nullptr;
++
++    bool forced_refused = false;
++
++    if (on_backend && gsmpl->chain_cpu) {
++        // the end of the thinking block is not a choice, unless the grammar does not allow it here
++        const llama_token forced = common_reasoning_budget_get_forced(rbudget);
++        forced_refused = forced != LLAMA_TOKEN_NULL && grammar_is_active(gsmpl) && !grammar_allows(gsmpl, forced);
++        if (forced != LLAMA_TOKEN_NULL && !forced_refused) {
++            gsmpl->cur.assign(1, llama_token_data{ forced, 0.0f, 1.0f });
++            cur_p = { gsmpl->cur.data(), 1, 0, true };
++            return forced;
++        }
++    }
++
++    // the grammar has to see the whole vocabulary first
++    const bool from_raw = forced_refused || (on_backend && gsmpl->chain_cpu && grammar_first && grammar_is_active(gsmpl));
++
++    if (!from_raw) {
++        gsmpl->set_logits(ctx, idx);
+ 
+         if (id != LLAMA_TOKEN_NULL) {
++            // a backend sampler has already sampled the token
+             LOG_DBG("%s: Backend sampler selected token: '%d'. Will not run any CPU samplers\n", __func__, id);
+ 
+-            GGML_ASSERT(!gsmpl->grmr    && "using grammar in combination with backend sampling is not supported");
+-            GGML_ASSERT(!gsmpl->rbudget && "using reasoning budget in combination with backend sampling is not supported");
++            GGML_ASSERT((gsmpl->chain_cpu || (!grmr && !rbudget)) && "this sampler was not set up for a grammar or a reasoning budget with backend sampling");
+ 
+             for (size_t i = 0; i < cur_p.size; ++i) {
+                 if (cur_p.data[i].id == id) {
+@@ -643,50 +743,44 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
                      break;
-                 case COMMON_SAMPLER_TYPE_ADAPTIVE_P:
-@@ -738,6 +765,94 @@ static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
+                 }
+             }
++        } else {
++            // apply reasoning budget first
++            llama_sampler_apply(rbudget, &cur_p);
+ 
+-            return id;
+-        }
+-    }
+-
+-    // apply reasoning budget first
+-    llama_sampler_apply(rbudget, &cur_p);
+-
+-    if (grammar_first && grammar_should_apply(gsmpl)) {
+-        llama_sampler_apply(grmr, &cur_p);
+-    }
+-
+-    llama_sampler_apply(chain, &cur_p);
+-
+-    id = cur_p.data[cur_p.selected].id;
++            if (grammar_first && grammar_should_apply(gsmpl)) {
++                llama_sampler_apply(grmr, &cur_p);
++            }
+ 
+-    if (grammar_first || !grammar_should_apply(gsmpl)) {
+-        return id;
+-    }
++            llama_sampler_apply(chain, &cur_p);
+ 
+-    // check if it the sampled token fits the grammar (grammar-based rejection sampling)
+-    {
+-        llama_token_data       single_token_data       = { id, 1.0f, 0.0f };
+-        llama_token_data_array single_token_data_array = { &single_token_data, 1, -1, false };
++            id = cur_p.data[cur_p.selected].id;
++        }
+ 
+-        llama_sampler_apply(grmr, &single_token_data_array);
++        if (grammar_first || !grammar_should_apply(gsmpl)) {
++            return id;
++        }
+ 
+-        const bool is_valid = single_token_data_array.data[0].logit != -INFINITY;
+-        if (is_valid) {
++        // check if the sampled token fits the grammar (grammar-based rejection sampling)
++        if (grammar_allows(gsmpl, id)) {
+             return id;
+         }
+     }
+ 
+     // resampling:
+     // if the token is not valid, sample again, but first apply the grammar sampler and then the sampling chain
+-    gsmpl->set_logits(ctx, idx);
++    GGML_ASSERT((!on_backend || gsmpl->raw) && "common_sampler_prepare() must be called before llama_decode()");
+ 
+-    llama_sampler_apply(rbudget,  &cur_p);
++    gsmpl->set_logits(ctx, idx, on_backend);
++
++    if (!forced_refused) {
++        llama_sampler_apply(rbudget, &cur_p);
++    }
+ 
+     if (grammar_should_apply(gsmpl)) {
+-        llama_sampler_apply(grmr,  &cur_p);
++        llama_sampler_apply(grmr, &cur_p);
+     }
+ 
+-    llama_sampler_apply(chain, &cur_p);
++    llama_sampler_apply(on_backend ? gsmpl->chain_cpu : chain, &cur_p);
+ 
+     GGML_ASSERT(cur_p.selected != -1 && "no selected token during sampling - check your sampling configuration");
+ 
+@@ -713,7 +807,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
+ 
+         // do not accept draft tokens after an EOG - they are not output but would stay in the context
+         // on replay the last token is from the target and can be EOG, so a trailing EOG is still accepted
+-        if (draft[i] != id || (llama_vocab_is_eog(vocab, id) && i + 1 < draft.size())) {
++        if (draft[i] != id || (llama_vocab_is_eog(vocab, id) && i + 1 < draft.size()) || grammar_needs_new_batch(gsmpl)) {
+             break;
+         }
+     }
+@@ -738,6 +832,98 @@ static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
      return 0.0f;
  }
  
 +// The samplers that look back at the words before (penalties, DRY, mirostat, adaptive-p), and a grammar or budget, need one
 +// row after the other; XTC draws anew every time it is asked.
-+static bool block_accept_ok(const common_sampler * gsmpl) {
++static bool block_accept_ok(common_sampler * gsmpl) {
 +    static const bool off = [] { const char * e = getenv("LLAMA_SPEC_BLOCK"); return e && atoi(e) == 0; }();
 +    const auto & p = gsmpl->params;
 +    const bool penalties = p.penalty_last_n != 0 && (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f);
-+    return !off && !gsmpl->grmr && !gsmpl->rbudget && !penalties && p.dry_multiplier == 0.0f && p.mirostat == 0 && p.adaptive_target < 0.0f && p.xtc_probability <= 0.0f;
++    // a grammar that waits for its trigger and a budget that does not force yet change nothing: they only end the block early
++    const bool constrained = gsmpl->chain_cpu
++        ? grammar_is_active(gsmpl) || common_reasoning_budget_get_forced(gsmpl->rbudget) != LLAMA_TOKEN_NULL
++        : gsmpl->grmr || gsmpl->rbudget;
++    return !off && !constrained && !penalties && p.dry_multiplier == 0.0f && p.mirostat == 0 && p.adaptive_target < 0.0f && p.xtc_probability <= 0.0f;
 +}
 +
 +// Block verification: "Block Verification Accelerates Speculative Decoding" (Sun et al., https://arxiv.org/abs/2403.10444), algorithm 2.
@@ -383,7 +996,7 @@ index 078bfd9..7c92cc2 100644
 +    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
 +    for (size_t i = 0; i < result.size(); ++i) {
 +        common_sampler_accept(gsmpl, result[i], true);
-+        if (llama_vocab_is_eog(vocab, result[i])) {
++        if (llama_vocab_is_eog(vocab, result[i]) || grammar_is_active(gsmpl) || common_reasoning_budget_get_forced(gsmpl->rbudget) != LLAMA_TOKEN_NULL) {
 +            result.resize(i + 1);
 +        }
 +    }
@@ -394,7 +1007,7 @@ index 078bfd9..7c92cc2 100644
  // Accept a drafted token with probability min(1, p/q), else draw from norm(max(0, p - q)).
  // Preserves the target distribution exactly, and accepts more often than matching does when the
  // draft samples instead of taking its argmax.
-@@ -745,6 +860,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
+@@ -745,6 +931,10 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
      GGML_ASSERT(idxs.size()    == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
      GGML_ASSERT(draft_q.size() == draft.size() && "draft_q must have one entry per draft token");
  
@@ -405,6 +1018,32 @@ index 078bfd9..7c92cc2 100644
      std::vector<llama_token> result;
      result.reserve(idxs.size());
  
+@@ -803,6 +993,9 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
+         if (q_x > 0.0f && (p_x >= q_x || uni(gsmpl->rng) < p_x / q_x)) {
+             common_sampler_accept(gsmpl, draft[i], true);
+             result.push_back(draft[i]);
++            if (grammar_needs_new_batch(gsmpl)) {
++                break;
++            }
+             continue;
+         }
+ 
+diff --git a/common/sampling.h b/common/sampling.h
+index f19bd27..e6dde39 100644
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -55,6 +55,11 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
+ // get the underlying llama_sampler_chain
+ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
+ 
++// With params.backend_constrained the backend picks the token of a request with a grammar or a reasoning budget too, and the CPU
++// only checks it. Call this before every llama_decode() that outputs tokens of the sequence: it requests the raw logits for the
++// steps in which the grammar may refuse the token. all_rows: the grammar may become active inside the batch and no output may be skipped
++void common_sampler_prepare(struct common_sampler * gsmpl, struct llama_context * ctx, llama_seq_id seq_id, bool all_rows);
++
+ // extended sampling implementation:
+ //
+ // - set logits
 diff --git a/common/speculative.cpp b/common/speculative.cpp
 index 79ca8d5..1dd72ca 100644
 --- a/common/speculative.cpp
@@ -1410,11 +2049,12 @@ index 0000000..1bc823d
 +}
 diff --git a/ggml/src/ggml-cuda/attn.cu b/ggml/src/ggml-cuda/attn.cu
 new file mode 100644
-index 0000000..6b1baa4
+index 0000000..6148ae4
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/attn.cu
-@@ -0,0 +1,410 @@
+@@ -0,0 +1,567 @@
 +#include "attn.cuh"
++#include "top-k.cuh"
 +
 +#include "common-launch.cuh"
 +#include "fusion.cuh"
@@ -1749,6 +2389,157 @@ index 0000000..6b1baa4
 +    return w.j - 1 - i;
 +}
 +
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++// One bit per pool per query. Compact their union in pool order, then write four cells at a time.
++static __global__ __launch_bounds__(512) void at_group_rows(
++        const int * top, const float * score, const int4 * cells, const int * extra,
++        int * list, half * mask, int pools, int n_kv, int n_res) {
++    __shared__ unsigned bits[8][1024];
++    __shared__ unsigned short ids[4096];
++    __shared__ int sums[16];
++    const int tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
++    const int token = blockIdx.x * 8;
++    top   += token * 512;
++    score += int64_t(token) * pools;
++    extra += token * 3;
++    list  += blockIdx.x * n_res;
++    mask  += token * n_res;
++
++    int picks[8];
++#pragma unroll
++    for (int j = 0; j < 8; ++j) {
++        const int p = top[j*512 + tid];
++        picks[j] = unsigned(p) < unsigned(pools) && score[j*pools + p] > -INFINITY ? p : -1;
++    }
++
++    int total = 0;
++    for (int base = 0; base < pools; base += 32768) {
++        const int words = min(1024, (pools - base + 31)/32);
++        for (int i = tid; i < words; i += 512) {
++#pragma unroll
++            for (int j = 0; j < 8; ++j) {
++                bits[j][i] = 0;
++            }
++        }
++        __syncthreads();
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            const unsigned p = picks[j] - base;
++            if (p < 32768) {
++                atomicOr(&bits[j][p/32], 1u << (p % 32));
++            }
++        }
++        __syncthreads();
++
++        int count = 0;
++        for (int i = tid; i < ((words + 511)/512)*512; i += 512) {
++            unsigned live = 0;
++            if (i < words) {
++#pragma unroll
++                for (int j = 0; j < 8; ++j) {
++                    live |= bits[j][i];
++                }
++            }
++            const int n = __popc(live);
++            int sum = n;
++#pragma unroll
++            for (int d = 1; d < 32; d *= 2) {
++                const int other = __shfl_up_sync(0xffffffffu, sum, d);
++                if (lane >= d) {
++                    sum += other;
++                }
++            }
++            if (lane == 31) {
++                sums[warp] = sum;
++            }
++            __syncthreads();
++            int pos = count + sum - n;
++#pragma unroll
++            for (int w = 0; w < 16; ++w) {
++                pos   += w < warp ? sums[w] : 0;
++                count += sums[w];
++            }
++            while (live) {
++                ids[pos++] = i*32 + __ffs(live) - 1;
++                live &= live - 1;
++            }
++            __syncthreads();
++        }
++
++        for (int i = tid; i < count; i += 512) {
++            const int p = ids[i];
++            int4 c = cells[base + p];
++            c.x = unsigned(c.x) < unsigned(n_kv) ? c.x : -1;
++            c.y = unsigned(c.y) < unsigned(n_kv) ? c.y : -1;
++            c.z = unsigned(c.z) < unsigned(n_kv) ? c.z : -1;
++            c.w = unsigned(c.w) < unsigned(n_kv) ? c.w : -1;
++            ((int4 *) list)[total + i] = c;
++            const uint2 dead = make_uint2(0xfc00fc00u, 0xfc00fc00u);
++            const uint2 valid = make_uint2((c.x < 0 ? 0xfc00u : 0u) | (c.y < 0 ? 0xfc000000u : 0u),
++                                           (c.z < 0 ? 0xfc00u : 0u) | (c.w < 0 ? 0xfc000000u : 0u));
++#pragma unroll
++            for (int j = 0; j < 8; ++j) {
++                ((uint2 *) (mask + j*n_res))[total + i] = (bits[j][p/32] >> (p % 32)) & 1 ? valid : dead;
++            }
++        }
++        total += count;
++        __syncthreads();
++    }
++    if (tid < 24) {
++        const int c = extra[tid];
++        const bool ok = unsigned(c) < unsigned(n_kv);
++        list[4*total + tid] = ok ? c : -1;
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            mask[j*n_res + 4*total + tid] = __float2half(ok && j == tid/3 ? 0.0f : -INFINITY);
++        }
++    }
++    for (int i = total + 6 + tid; i < n_res/4; i += 512) {
++        ((int4 *) list)[i] = make_int4(-1, -1, -1, -1);
++#pragma unroll
++        for (int j = 0; j < 8; ++j) {
++            ((uint2 *) (mask + j*n_res))[i] = make_uint2(0xfc00fc00u, 0xfc00fc00u);
++        }
++    }
++}
++
++static bool at_group(ggml_backend_cuda_context * ctx, const ggml_cuda_attn_sel_match & m) {
++    static const bool enabled = [] {
++        const char * s = getenv("GGML_CUDA_QSA_ROWS");
++        return !s || atoi(s) != 0;
++    }();
++    const int cc = ggml_cuda_info().devices[ctx->device].cc;
++    ggml_tensor * top = m.list->src[0];
++    const int64_t np = m.score->ne[0], nt = m.score->ne[1], nr = m.list->ne[0];
++    if (!enabled || !GGML_CUDA_CC_IS_NVIDIA(cc) || cc < 900 || nt < 256 || nt > 8192 || nt % 8 != 0 ||
++            np < 512 || np > 65536 || nr < 4096*4 + 24 || nr > 32768 || nr % 4 != 0 ||
++            !at_dims(top, GGML_TYPE_I32, 512, nt) || !at_dims(m.score, GGML_TYPE_F32, np, nt) ||
++            !at_dims(m.cells, GGML_TYPE_I32, 4, np) || !at_dims(m.extra, GGML_TYPE_I32, 3, nt) ||
++            !at_dims(m.mask, GGML_TYPE_F16, nr, nt) || !at_dims(m.list, GGML_TYPE_I32, nr, nt/8)) {
++        return false;
++    }
++    const int n_kv = ggml_get_op_params_i32(m.list, GGML_INTERNAL_OP_PARAMS);
++    if (n_kv <= 0 || n_kv != ggml_get_op_params_i32(m.mask, GGML_INTERNAL_OP_PARAMS) ||
++            ggml_get_op_params_i32(m.list, GGML_INTERNAL_OP_PARAMS + 1) != 8 ||
++            ggml_get_op_params_i32(m.mask, GGML_INTERNAL_OP_PARAMS + 1) != 8 ||
++            !at_addr(m.cells, 16) || !at_addr(m.list, 16) || !at_addr(m.mask, 8) || ggml_cuda_tensors_overlap(m.list, m.mask)) {
++        return false;
++    }
++    for (const ggml_tensor * in : { (const ggml_tensor *) top, m.score, m.cells, m.extra }) {
++        if (!ggml_is_contiguous(in) || ggml_cuda_tensors_overlap(in, m.list) || ggml_cuda_tensors_overlap(in, m.mask)) {
++            return false;
++        }
++    }
++    if (!ggml_is_contiguous(m.list) || !ggml_is_contiguous(m.mask)) {
++        return false;
++    }
++    ggml_cuda_op_top_k(*ctx, top);
++    at_group_rows<<<nt/8, 512, 0, ctx->stream()>>>((const int *) top->data, (const float *) m.score->data,
++            (const int4 *) m.cells->data, (const int *) m.extra->data, (int *) m.list->data, (half *) m.mask->data, np, n_kv, nr);
++    return true;
++}
++#endif
++
 +static int at_try_sel(ggml_backend_cuda_context * cuda_ctx, const ggml_cgraph * cgraph, const int i) {
 +    ggml_cuda_attn_sel_match m;
 +    int skip = 0;
@@ -1761,6 +2552,11 @@ index 0000000..6b1baa4
 +    if (skip == 0) {
 +        AT_NO();
 +    }
++#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
++    if (m.vis == nullptr && m.score->ne[1] >= 256 && at_group(cuda_ctx, m)) {
++        return skip;
++    }
++#endif
 +    const int64_t n_pool = m.score->ne[0], nt = m.score->ne[1], n_top = m.list->src[0]->ne[0], n_extra = m.extra->ne[0], n_res = m.list->ne[0];
 +    if (nt < 1 || nt > AT_MAX_TOKENS || n_pool > INT32_MAX/AT_KPOOL || !at_dims(m.score, GGML_TYPE_F32, n_pool, nt) || !at_dims(m.list->src[0], GGML_TYPE_I32, n_top, nt) ||
 +            !at_list(m.cells, GGML_TYPE_I32, n_pool*AT_KPOOL) || m.cells->ne[0] != AT_KPOOL || !at_list(m.extra, GGML_TYPE_I32, n_extra*nt) || m.extra->ne[1] != nt ||
@@ -2097,6 +2893,28 @@ index 1ed7c0e..3da5d35 100644
      return true;
  #endif
  }
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+index 6c1ec0b..201cf74 100644
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -998,6 +998,17 @@ void launch_fattn(
+             blocks_num.x = nblocks_stream_k;
+         }
+ 
++        if constexpr (DV == 256 && ncols1 == 8 && ncols2 == 8) {
++            static const int whole = [] {
++                const char * s = getenv("GGML_CUDA_QSA_WHOLE");
++                return s ? atoi(s) : 1;
++            }();
++            if (whole > 0 && GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= 900 && kv_rows && async_kv_preload && scan_mask &&
++                    ntiles_dst >= nsm && ntiles_dst <= 4096 && K->type == GGML_TYPE_Q8_0 && V->type == GGML_TYPE_Q8_0) {
++                blocks_num.x = ntiles_dst;
++            }
++        }
++
+         if (ntiles_dst % blocks_num.x != 0) { // Fixup is only needed if the SMs work on fractional tiles.
+             dst_tmp_meta.alloc((size_t(blocks_num.x) * ncols * (2 + DV/2)));
+         }
 diff --git a/ggml/src/ggml-cuda/fattn-vec.cuh b/ggml/src/ggml-cuda/fattn-vec.cuh
 index e39c625..960869d 100644
 --- a/ggml/src/ggml-cuda/fattn-vec.cuh
@@ -3500,7 +4318,7 @@ index 0000000..5029ad8
 +    }
 +}
 diff --git a/ggml/src/ggml-cuda/ggml-cuda.cu b/ggml/src/ggml-cuda/ggml-cuda.cu
-index 8d375d7..54270cc 100644
+index 8d375d7..9e9c3a8 100644
 --- a/ggml/src/ggml-cuda/ggml-cuda.cu
 +++ b/ggml/src/ggml-cuda/ggml-cuda.cu
 @@ -36,6 +36,7 @@
@@ -3524,7 +4342,7 @@ index 8d375d7..54270cc 100644
      if (copy_event != nullptr) {
          CUDA_CHECK(cudaEventDestroy(copy_event));
      }
-@@ -2436,6 +2443,77 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
+@@ -2436,6 +2443,78 @@ static void ggml_backend_cuda_free(ggml_backend_t backend) {
      delete backend;
  }
  
@@ -3547,7 +4365,8 @@ index 8d375d7..54270cc 100644
 +static bool ggml_backend_cuda_pack_inputs(ggml_backend_t backend, ggml_tensor ** dst, ggml_tensor ** src, int n) {
 +    auto & ctx = *(ggml_backend_cuda_context *) backend->context;
 +    constexpr size_t capacity = 512*1024;
-+    if (ggml_cuda_info().devices[ctx.device].cc < GGML_CUDA_CC_HOPPER || ctx.curr_stream_no != 0 || n > 32) {
++    const int cc = ggml_cuda_info().devices[ctx.device].cc;
++    if ((cc < GGML_CUDA_CC_HOPPER && cc != GGML_CUDA_CC_TURING) || ctx.curr_stream_no != 0 || n > 32) {
 +        return false;
 +    }
 +
@@ -3602,7 +4421,7 @@ index 8d375d7..54270cc 100644
  static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
      ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
      ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
-@@ -2448,12 +2526,43 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
+@@ -2448,12 +2527,43 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
      CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
  }
  
@@ -3646,7 +4465,7 @@ index 8d375d7..54270cc 100644
      CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
  }
  
-@@ -2632,6 +2741,42 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
+@@ -2632,6 +2742,42 @@ static const void * ggml_cuda_graph_get_key(ggml_cgraph * cgraph) {
      return cgraph->nodes[0];
  }
  
@@ -3689,7 +4508,7 @@ index 8d375d7..54270cc 100644
  static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph) {
      bool res = false;
  
-@@ -2764,12 +2909,23 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
+@@ -2764,12 +2910,23 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
  }
  
  // number of ggml nodes per CUDA graph chunk, 0 captures the whole ggml graph as one CUDA graph
@@ -3719,7 +4538,7 @@ index 8d375d7..54270cc 100644
  }
  
  // end the capture of chunk `idx`, update or create its executable and launch it
-@@ -2790,6 +2946,9 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
+@@ -2790,6 +2947,9 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
      CUDA_CHECK(cudaGraphDestroy(cuda_graph));
  
      CUDA_CHECK(cudaGraphLaunch(graph->instances[idx], cuda_ctx->stream()));
@@ -3729,7 +4548,7 @@ index 8d375d7..54270cc 100644
  
      // the next chunk is instantiated after the host calls of this one: the runtime does not instantiate a graph while a host function waits
      ggml_cuda_internal_async_serve(*cuda_ctx);
-@@ -2809,7 +2968,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -2809,7 +2969,8 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
  
  #ifdef USE_CUDA_GRAPH
      ggml_cuda_graph * graph      = use_cuda_graph ? cuda_ctx->cuda_graph(graph_key) : nullptr;
@@ -3739,7 +4558,7 @@ index 8d375d7..54270cc 100644
      int               chunk_end  = chunk_size;
      size_t            n_chunks   = 0;
  #endif // USE_CUDA_GRAPH
-@@ -3027,6 +3187,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
+@@ -3027,6 +3188,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
          // the chunks were launched during capture, otherwise launch them here
          for (cudaGraphExec_t instance : graph->instances) {
              CUDA_CHECK(cudaGraphLaunch(instance, cuda_ctx->stream()));
@@ -3749,7 +4568,7 @@ index 8d375d7..54270cc 100644
          }
  #else
          GGML_UNUSED(graph_key);
-@@ -3072,6 +3235,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -3072,6 +3236,8 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
          const bool graph_reused     = cgraph->uid != 0 && cgraph->uid == graph->uid;
          const bool graph_compatible = graph_reused || ggml_cuda_graph_check_compability(cgraph);
          if (graph_compatible) {
@@ -3758,7 +4577,7 @@ index 8d375d7..54270cc 100644
              const bool properties_changed = ggml_cuda_graph_update_required(cuda_ctx, cgraph);
  
              if (!graph->warmup_complete) {
-@@ -3087,7 +3252,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -3087,7 +3253,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
                  // else: properties changed or first call - execute directly (use_cuda_graph stays false)
              } else {
                  // Post-warmup: normal CUDA graph operation
@@ -3767,7 +4586,7 @@ index 8d375d7..54270cc 100644
                      // Properties changed - reset warmup, execute directly until stable again
                      graph->warmup_complete = false;
                      if (ggml_cuda_graph_debug_enabled()) {
-@@ -3095,7 +3260,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -3095,7 +3261,7 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
                      }
                  } else {
                      use_cuda_graph = true;
@@ -3776,7 +4595,7 @@ index 8d375d7..54270cc 100644
                  }
              }
          }
-@@ -3124,8 +3289,13 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
+@@ -3124,8 +3290,13 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend,
          CUDA_CHECK(cudaStreamBeginCapture(cuda_ctx->stream(), cudaStreamCaptureModeRelaxed));
      }
  
@@ -3790,7 +4609,7 @@ index 8d375d7..54270cc 100644
      // [TAG_CONVERT_SCRATCH]
      cuda_ctx->convert_scratch_clear();
  
-@@ -4447,6 +4617,14 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
+@@ -4447,6 +4618,14 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t
      GGML_UNUSED(reg);
  }
  
@@ -3805,7 +4624,7 @@ index 8d375d7..54270cc 100644
  static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, const char * name) {
      GGML_UNUSED(reg);
      if (strcmp(name, "ggml_backend_comm_init") == 0) {
-@@ -4469,6 +4647,14 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
+@@ -4469,6 +4648,14 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
      if (strcmp(name, "ggml_backend_unregister_host_buffer") == 0) {
          return (void *)ggml_backend_cuda_unregister_host_buffer;
      }
@@ -3822,10 +4641,10 @@ index 8d375d7..54270cc 100644
      }
 diff --git a/ggml/src/ggml-cuda/gt-kernels.cuh b/ggml/src/ggml-cuda/gt-kernels.cuh
 new file mode 100644
-index 0000000..6498782
+index 0000000..e30dbbe
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/gt-kernels.cuh
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,92 @@
 +// Merged output step of the linear attention layers of qwen4exp for a few tokens: 2 kernels instead of 5.
 +//   gt_in: RMS norm of each head, times the norm weights, times the sigmoid of the gate; writes the values or the q8 rows for the output matrix
 +//   q8_mv: a Q8_0 matrix times these rows
@@ -3872,13 +4691,14 @@ index 0000000..6498782
 +}
 +
 +// R matrix rows per block, a thread per q8 block of a row (K a multiple of 1024)
-+template <int K, int R, int J>
-+static __global__ void __launch_bounds__(R*K/32, 1) q8_mv(const uint32_t * w, const uint8_t * q8, float * dst, const int64_t sd1, const int n_tokens) {
++template <int K, int R, int J, bool fixed = false>
++static __global__ void __launch_bounds__(R*K/32, 1) q8_mv(const uint32_t * w, const uint8_t * q8, float * dst, const int64_t sd1, const int nt) {
++    const int n_tokens = fixed ? J : nt;
 +    ggml_cuda_pdl_lc();
 +    using Q = q8_row<K>;
 +    constexpr int W = Q::NB/32;   // warps per row
 +    const int tid = threadIdx.x, r = tid / Q::NB, b = tid % Q::NB, k = hc3_word(b), row = blockIdx.x*R + r;
-+    __shared__ float sums[HC3_MAX_TOKENS][R*W];
++    __shared__ float sums[fixed ? J : HC3_MAX_TOKENS][R*W];
 +    uint32_t v[9];
 +#pragma unroll
 +    for (int i = 0; i < 9; i++) v[i] = w[(int64_t) row*Q::NW + k + i];
@@ -4016,10 +4836,10 @@ index 0000000..4f41387
 +}
 diff --git a/ggml/src/ggml-cuda/gt.cu b/ggml/src/ggml-cuda/gt.cu
 new file mode 100644
-index 0000000..6bd4bf5
+index 0000000..1cbb7e8
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/gt.cu
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,116 @@
 +#include "gt.cuh"
 +#include "hc3.cuh"
 +
@@ -4129,7 +4949,9 @@ index 0000000..6bd4bf5
 +    ggml_cuda_pool_alloc<uint8_t> q8(cuda_ctx->pool(), (size_t) nt*q8_row<GT_N>::BYTES);
 +    ggml_cuda_kernel_launch(gt_in<true>, p_in, (const float *) x->data, s(x->nb[2]), (const float *) z->data, s(z->nb[2]), (const float *) w->data, eps,
 +            q8.get(), (float *) nullptr);
-+    const auto kernel = t == 1 ? q8_mv<GT_N, 1, 1> : t == 2 ? q8_mv<GT_N, 1, 2> : t <= 4 ? q8_mv<GT_N, 1, 4> : q8_mv<GT_N, 1, 8>;
++    const auto kernel = hc3_fixed(ggml_cuda_info().devices[cuda_ctx->device].cc, t) ?
++            (t == 1 ? q8_mv<GT_N, 1, 1, true> : q8_mv<GT_N, 1, 2, true>) :
++            t == 1 ? q8_mv<GT_N, 1, 1> : t == 2 ? q8_mv<GT_N, 1, 2> : t <= 4 ? q8_mv<GT_N, 1, 4> : q8_mv<GT_N, 1, 8>;
 +    ggml_cuda_kernel_launch(kernel, ggml_cuda_kernel_launch_params(dim3((int) wo->ne[1], 1, 1), dim3(GT_N/32, 1, 1), 0, stream),
 +            (const uint32_t *) wo->data, (const uint8_t *) q8.get(), (float *) mm->data, s(mm->nb[1]), t);
 +    return outputs[0] - i;
@@ -4524,10 +5346,10 @@ index 0000000..475bd16
 +}
 diff --git a/ggml/src/ggml-cuda/hc3-kernels.cuh b/ggml/src/ggml-cuda/hc3-kernels.cuh
 new file mode 100644
-index 0000000..d90f726
+index 0000000..ee65b6e
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/hc3-kernels.cuh
-@@ -0,0 +1,304 @@
+@@ -0,0 +1,310 @@
 +// Merged hyper-connection step of qwen4exp for a few tokens: 3 kernels instead of 9.
 +//   hc3_in  : residual += x * inject gate, RMS norm of each stream, times the norm weights, and the q8 rows for the down matrix
 +//   hc3_down: [down | inject] matrix times scale
@@ -4697,16 +5519,16 @@ index 0000000..d90f726
 +
 +// one block per row and group of tokens, a thread per q8 block of the row
 +// J tokens are computed side by side, a last group that is not full repeats the last token
-+template <int J>
++template <int J, bool fixed = false>
 +static __global__ void __launch_bounds__(HC3_KB, 1) hc3_down(
 +        const uint32_t * w, const uint8_t * q8, float * dst, const int64_t sd1, const float scale, const int n_all, const int each) {
 +    ggml_cuda_pdl_lc();
-+    int first;
-+    const int n_tokens = hc3_group(n_all, each, first);
++    int first = 0;
++    const int n_tokens = fixed ? J : hc3_group(n_all, each, first);
 +    q8  += (int64_t) first*HC3_Q_BYTES;
 +    dst += first*sd1;
 +    const int row = blockIdx.x, b = threadIdx.x, k = hc3_word(b);
-+    __shared__ float sums[HC3_MAX_TOKENS][HC3_KB/32];
++    __shared__ float sums[fixed ? J : HC3_MAX_TOKENS][HC3_KB/32];
 +    uint32_t v[9];
 +#pragma unroll
 +    for (int i = 0; i < 9; i++) v[i] = w[(int64_t) row*HC3_KW + k + i];
@@ -4742,13 +5564,13 @@ index 0000000..d90f726
 +}
 +
 +// a warp per output value: 8 lanes per stream, one q8 block each. Blocks as in hc3_down
-+template <int J>
++template <int J, bool fixed = false>
 +static __global__ void __launch_bounds__(HC3_R, 1) hc3_up(
 +        const uint32_t * w, const float * lo, const int64_t sl1, const float * norm, float * dst, const int64_t sd1, const float scale,
 +        const int n_all, const int each) {
 +    ggml_cuda_pdl_lc();
-+    int first;
-+    const int n_tokens = hc3_group(n_all, each, first);
++    int first = 0;
++    const int n_tokens = fixed ? J : hc3_group(n_all, each, first);
 +    lo   += first*sl1;
 +    norm += (int64_t) first*HC3_K;
 +    dst  += first*sd1;
@@ -4808,6 +5630,12 @@ index 0000000..d90f726
 +    }
 +}
 +
++// One group, exactly J tokens. Skip the partial group and loop controls on Turing.
++static inline bool hc3_fixed(int cc, int nt) {
++    static const bool enabled = [] { const char * s = getenv("GGML_CUDA_TI_FIXED_Q8"); return !s || atoi(s) != 0; }();
++    return enabled && cc == GGML_CUDA_CC_TURING && (nt == 1 || nt == 2);
++}
++
 +// How a kernel over rows and tokens is launched: j tokens side by side, `each` tokens per block.
 +struct hc3_split {
 +    int j, each;
@@ -4834,10 +5662,10 @@ index 0000000..d90f726
 +}
 diff --git a/ggml/src/ggml-cuda/hc3.cu b/ggml/src/ggml-cuda/hc3.cu
 new file mode 100644
-index 0000000..f27eea3
+index 0000000..854c6aa
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/hc3.cu
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,235 @@
 +#include "hc3.cuh"
 +
 +#include "common-launch.cuh"
@@ -5055,13 +5883,18 @@ index 0000000..f27eea3
 +            (float *) m.out->data, s(m.out_nb1), s(m.out_nb2), (float *) m.mul->data, q8.get());
 +    }
 +
++    const bool fixed = hc3_fixed(ggml_cuda_info().devices[cuda_ctx->device].cc, nt);
 +    const hc3_split sd = hc3_split_get(HC3_DOWN, nt);
-+    const auto down = sd.j == 1 ? hc3_down<1> : sd.j == 2 ? hc3_down<2> : sd.j <= 4 ? hc3_down<4> : hc3_down<8>;
++    const auto down = fixed && sd.each >= nt && sd.j == nt ?
++            (nt == 1 ? hc3_down<1, true> : hc3_down<2, true>) :
++            sd.j == 1 ? hc3_down<1> : sd.j == 2 ? hc3_down<2> : sd.j <= 4 ? hc3_down<4> : hc3_down<8>;
 +    ggml_cuda_kernel_launch(down, ggml_cuda_kernel_launch_params(dim3((int) m.down->src[0]->ne[1], sd.groups(nt), 1), dim3(HC3_KB, 1, 1), 0, stream),
 +            (const uint32_t *) m.down->src[0]->data, (const uint8_t *) q8.get(), (float *) m.lo->data, s(m.lo->nb[1]), ggml_get_op_params_f32(m.lo, 0), nt, sd.each);
 +
 +    const hc3_split su = hc3_split_get(HC3_UP, nt);
-+    const auto up = su.j == 1 ? hc3_up<1> : su.j == 2 ? hc3_up<2> : su.j <= 4 ? hc3_up<4> : hc3_up<8>;
++    const auto up = fixed && su.each >= nt && su.j == nt ?
++            (nt == 1 ? hc3_up<1, true> : hc3_up<2, true>) :
++            su.j == 1 ? hc3_up<1> : su.j == 2 ? hc3_up<2> : su.j <= 4 ? hc3_up<4> : hc3_up<8>;
 +    ggml_cuda_kernel_launch(up, ggml_cuda_kernel_launch_params(dim3(HC3_H/(HC3_R/32), su.groups(nt), 1), dim3(HC3_R, 1, 1), std::min(nt, su.each)*(HC3_RW + HC3_RB)*4, stream),
 +            (const uint32_t *) m.up->src[0]->data, (const float *) m.lo->data, s(m.lo->nb[1]), (const float *) m.mul->data,
 +            (float *) m.pre->data, s(m.pre->nb[1]), ggml_get_op_params_f32(m.pre, 0), nt, su.each);
@@ -7086,7 +7919,7 @@ index 7e0dcdd..2ad27af 100644
 +void ggml_cuda_op_ssm_conv_state_long(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state_long & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst);
 diff --git a/ggml/src/ggml-cuda/sx-kernels.cuh b/ggml/src/ggml-cuda/sx-kernels.cuh
 new file mode 100644
-index 0000000..e99a490
+index 0000000..644d3f9
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sx-kernels.cuh
 @@ -0,0 +1,153 @@
@@ -7139,15 +7972,15 @@ index 0000000..e99a490
 +}
 +
 +// one block per hidden value and group of tokens (hc3_group): 2 warps on its gate row, 2 on its up row
-+template <int J>
++template <int J, bool fixed = false>
 +static __global__ void __launch_bounds__(2*SX_NB, 1) sx_gu(const uint32_t * wg, const uint32_t * wu, const uint8_t * q8, float * h, const int n_all, const int each) {
 +    ggml_cuda_pdl_lc();
-+    int first;
-+    const int n_tokens = hc3_group(n_all, each, first);
++    int first = 0;
++    const int n_tokens = fixed ? J : hc3_group(n_all, each, first);
 +    q8 += (int64_t) first*SX_Q_BYTES;
 +    h  += first*SX_F;
 +    const int row = blockIdx.x, tid = threadIdx.x, b = tid % SX_NB, k = hc3_word(b);
-+    __shared__ float sums[HC3_MAX_TOKENS][4];
++    __shared__ float sums[fixed ? J : HC3_MAX_TOKENS][4];
 +    const uint32_t * w = (tid < SX_NB ? wg : wu) + (int64_t) row*SX_NW + k;
 +    uint32_t v[9];
 +#pragma unroll
@@ -7182,13 +8015,13 @@ index 0000000..e99a490
 +}
 +
 +// half a warp per output value, blocks as in hc3_down
-+template <int J>
++template <int J, bool fixed = false>
 +static __global__ void __launch_bounds__(SX_F, 1) sx_down(
 +        const uint32_t * w, const float * h, const uint8_t * q8, const float * add, const int64_t sa1, float * dst, const int64_t sd1,
 +        const int n_all, const int each) {
 +    ggml_cuda_pdl_lc();
-+    int first;
-+    const int n_tokens = hc3_group(n_all, each, first);
++    int first = 0;
++    const int n_tokens = fixed ? J : hc3_group(n_all, each, first);
 +    h   += first*SX_F;
 +    q8  += (int64_t) first*SX_Q_BYTES;
 +    add += first*sa1;
@@ -7541,10 +8374,10 @@ index 0000000..4ec915c
 +}
 diff --git a/ggml/src/ggml-cuda/sx.cu b/ggml/src/ggml-cuda/sx.cu
 new file mode 100644
-index 0000000..18e93b8
+index 0000000..583cc18
 --- /dev/null
 +++ b/ggml/src/ggml-cuda/sx.cu
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,116 @@
 +#include "sx.cuh"
 +#include "hc3.cuh"
 +
@@ -7644,12 +8477,17 @@ index 0000000..18e93b8
 +    } else {
 +        ggml_cuda_kernel_launch(sx_in<float>, p_in, (const float *) x->data, s(x->nb[1]), (const float *) ws->data, q8.get());
 +    }
++    const bool fixed = hc3_fixed(ggml_cuda_info().devices[cuda_ctx->device].cc, t);
 +    const hc3_split sp_gu = hc3_split_get(SX_GU, t);
-+    const auto gu = sp_gu.j == 1 ? sx_gu<1> : sp_gu.j == 2 ? sx_gu<2> : sp_gu.j <= 4 ? sx_gu<4> : sx_gu<8>;
++    const auto gu = fixed && sp_gu.each >= t && sp_gu.j == t ?
++            (t == 1 ? sx_gu<1, true> : sx_gu<2, true>) :
++            sp_gu.j == 1 ? sx_gu<1> : sp_gu.j == 2 ? sx_gu<2> : sp_gu.j <= 4 ? sx_gu<4> : sx_gu<8>;
 +    ggml_cuda_kernel_launch(gu, ggml_cuda_kernel_launch_params(dim3(SX_F, sp_gu.groups(t), 1), dim3(2*SX_NB, 1, 1), 0, stream),
 +            (const uint32_t *) wg->data, (const uint32_t *) wu->data, (const uint8_t *) q8.get(), h.get(), t, sp_gu.each);
 +    const hc3_split sp_dn = hc3_split_get(SX_DOWN, t);
-+    const auto dn = sp_dn.j == 1 ? sx_down<1> : sp_dn.j == 2 ? sx_down<2> : sp_dn.j <= 4 ? sx_down<4> : sx_down<8>;
++    const auto dn = fixed && sp_dn.each >= t && sp_dn.j == t ?
++            (t == 1 ? sx_down<1, true> : sx_down<2, true>) :
++            sp_dn.j == 1 ? sx_down<1> : sp_dn.j == 2 ? sx_down<2> : sp_dn.j <= 4 ? sx_down<4> : sx_down<8>;
 +    ggml_cuda_kernel_launch(dn, ggml_cuda_kernel_launch_params(dim3(SX_N/(SX_F/SX_FB), sp_dn.groups(t), 1), dim3(SX_F, 1, 1), std::min(t, sp_dn.each)*(SX_FW + SX_FB)*4, stream),
 +            (const uint32_t *) wd->data, (const float *) h.get(), (const uint8_t *) q8.get(), (const float *) add->data, s(add->nb[1]),
 +            (float *) out->data, s(out->nb[1]), t, sp_dn.each);
@@ -8053,6 +8891,33 @@ index 7108389..f641034 100644
      GGML_ASSERT(      q->ne[1] == weights->ne[0]);
      GGML_ASSERT(      k->ne[1] == 1);
      GGML_ASSERT(   mask->ne[1] == q->ne[2]);
+diff --git a/include/llama.h b/include/llama.h
+index 971df92..8e5291b 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1485,6 +1485,12 @@ extern "C" {
+     // note: prefer initializing the context with llama_context_params.samplers when possible
+     LLAMA_API bool llama_set_sampler(struct llama_context * ctx, llama_seq_id seq_id, struct llama_sampler * smpl);
+ 
++    // [EXPERIMENTAL]
++    // also copy the raw logits of a sequence that has a sampler attached, from the next llama_decode() on. Does not change the graph.
++    // llama_get_logits_ith() still returns the candidates of the attached sampler, the raw logits come from llama_get_raw_logits_ith()
++    LLAMA_API void    llama_set_raw_logits    (struct llama_context * ctx, llama_seq_id seq_id, bool value);
++    LLAMA_API float * llama_get_raw_logits_ith(struct llama_context * ctx, int32_t i);
++
+     // mirror of llama_sampler_i:
+     LLAMA_API struct llama_sampler * llama_sampler_init  (      struct llama_sampler_i * iface, llama_sampler_context_t ctx);
+     LLAMA_API const char *           llama_sampler_name  (const struct llama_sampler * smpl);
+@@ -1594,6 +1600,9 @@ extern "C" {
+                             size_t num_trigger_tokens);
+ 
+ 
++    /// @details Whether this is a lazy grammar that has not met its trigger yet. Such a grammar does not change any logit.
++    LLAMA_API bool llama_sampler_grammar_is_waiting(const struct llama_sampler * smpl);
++
+     /// NOTE: Avoid using on the full vocabulary as searching for repeated tokens can become slow. For example, apply top-k or top-p sampling first.
+     LLAMA_API struct llama_sampler * llama_sampler_init_penalties(
+                              int32_t   n_vocab,
 diff --git a/src/llama-adapter.cpp b/src/llama-adapter.cpp
 index 34651d6..f04b1e9 100644
 --- a/src/llama-adapter.cpp
@@ -8306,7 +9171,7 @@ index 196b0a6..f6997f3 100644
      LLM_TENSOR_PLE_VALUE,      // qwen4exp
      LLM_TENSOR_PLE_NORM_KEY,   // qwen4exp
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 89af142..f94a129 100644
+index 89af142..3b9c527 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
 @@ -1,6 +1,7 @@
@@ -8685,7 +9550,7 @@ index 89af142..f94a129 100644
  
          sched_need_reserve = true;
  
-@@ -2049,11 +2270,13 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
+@@ -2049,17 +2270,27 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
          }
  
          sampling.samplers.erase(seq_id);
@@ -8699,7 +9564,21 @@ index 89af142..f94a129 100644
  
      sched_need_reserve = true;
  
-@@ -2119,6 +2342,76 @@ bool llama_context::set_adapter_cvec(
+     return true;
+ }
+ 
++void llama_context::set_raw_logits(llama_seq_id seq_id, bool value) {
++    if (value) {
++        sampling.raw.insert(seq_id);
++    } else {
++        sampling.raw.erase(seq_id);
++    }
++}
++
+ void llama_context::set_adapters_lora(llama_adapter_lora ** adapters, size_t n_adapters, float * scales) {
+     LLAMA_LOG_DEBUG("%s: adapters = %p\n", __func__, (void *) adapters);
+ 
+@@ -2119,6 +2350,76 @@ bool llama_context::set_adapter_cvec(
      return res;
  }
  
@@ -8776,7 +9655,7 @@ index 89af142..f94a129 100644
  llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
      if (mctx && !mctx->apply()) {
          LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
-@@ -2126,6 +2419,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2126,6 +2427,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          return nullptr;
      }
  
@@ -8789,7 +9668,7 @@ index 89af142..f94a129 100644
      auto * res = get_gf_res_prev();
      auto * gf  = res->get_gf();
  
-@@ -2138,7 +2437,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2138,7 +2445,10 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
  
          n_reused++;
@@ -8800,7 +9679,7 @@ index 89af142..f94a129 100644
          gf_res_prev_active = nullptr;
          res->reset();
  
-@@ -2162,6 +2464,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2162,6 +2472,12 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
              return nullptr;
          }
  
@@ -8813,7 +9692,7 @@ index 89af142..f94a129 100644
          if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
              LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
              // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
-@@ -2173,6 +2481,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2173,6 +2489,7 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          }
  
          gf_res_prev_active = res;
@@ -8821,7 +9700,7 @@ index 89af142..f94a129 100644
      }
  
      // set the input data for the input tensors
-@@ -2189,6 +2498,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2189,6 +2506,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
      }
  
@@ -8830,7 +9709,7 @@ index 89af142..f94a129 100644
      const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
      if (status != GGML_STATUS_SUCCESS) {
          LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
-@@ -2196,6 +2507,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+@@ -2196,6 +2515,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
          return nullptr;
      }
  
@@ -8839,7 +9718,7 @@ index 89af142..f94a129 100644
      ret = GGML_STATUS_SUCCESS;
  
      return res;
-@@ -2207,6 +2520,10 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
+@@ -2207,6 +2528,10 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
          return -1;
      }
  
@@ -8850,7 +9729,25 @@ index 89af142..f94a129 100644
      const auto & hparams = model.hparams;
  
      if (batch_inp.n_embd > 0 && batch_inp.n_embd != hparams.n_embd_inp_enc()) {
-@@ -2480,6 +2797,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2452,7 +2777,7 @@ static void copy_tensor_async_rows(
+     }
+ }
+ 
+-static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers) {
++static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_seq_id, llama_sampler *> & samplers, const std::set<llama_seq_id> & raw) {
+     for (uint32_t i = 0; i < ubatch.n_tokens; i++) {
+         if (!ubatch.output[i]) {
+             continue;
+@@ -2461,7 +2786,7 @@ static bool needs_raw_logits(const llama_ubatch & ubatch, const std::map<llama_s
+         // Check if the output token has at least one sequence without a backend sampler.
+         for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+             llama_seq_id seq_id = ubatch.seq_id[i][j];
+-            if (samplers.find(seq_id) == samplers.end()) {
++            if (samplers.find(seq_id) == samplers.end() || raw.count(seq_id) > 0) {
+                 return true;
+             }
+         }
+@@ -2480,6 +2805,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          return -1;
      }
  
@@ -8859,7 +9756,7 @@ index 89af142..f94a129 100644
      if (batch_inp.n_embd > 0 && batch_inp.n_embd != batch_inp.n_embd_inp) {
          LLAMA_LOG_ERROR("%s: embd row width %zu does not match the decoder input %zu\n",
                  __func__, batch_inp.n_embd, batch_inp.n_embd_inp);
-@@ -2507,6 +2826,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2507,6 +2834,18 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      const bool output_all   = cparams.embeddings;
      // non-causal attention needs the whole sequence in one ubatch
      const bool embd_all     = output_all || !cparams.causal_attn;
@@ -8878,7 +9775,7 @@ index 89af142..f94a129 100644
      const bool has_samplers = !sampling.samplers.empty();
  
      const uint32_t n_seq_max = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
-@@ -2602,8 +2933,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2602,8 +2941,12 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      output_swaps.clear();
      embd_batch_idxs.clear();
  
@@ -8891,7 +9788,7 @@ index 89af142..f94a129 100644
      bool did_optimize = false;
  
      // handle any pending shifts/copies
-@@ -2665,6 +3000,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2665,6 +3008,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
          llama_sampler_backend_begin(entry.second);
      }
  
@@ -8900,7 +9797,16 @@ index 89af142..f94a129 100644
      int64_t n_outputs_prev = 0;
      int64_t n_tokens_prev  = 0;
  
-@@ -2887,6 +3224,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2772,7 +3117,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+         auto * t_embd_span = cparams.embeddings && ubatch.span ? res->get_embd_span() : nullptr;
+ 
+         // extract logits
+-        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers)) {
++        if (logits.data && t_logits && n_outputs > 0 && needs_raw_logits(ubatch, sampling.samplers, sampling.raw)) {
+             ggml_backend_t backend_res = ggml_backend_sched_get_tensor_backend(sched.get(), t_logits);
+             GGML_ASSERT(backend_res != nullptr);
+             GGML_ASSERT(logits.data != nullptr);
+@@ -2887,6 +3232,21 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
              copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
              copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
              copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
@@ -8922,7 +9828,7 @@ index 89af142..f94a129 100644
          }
  
          n_outputs_prev += n_outputs;
-@@ -2970,6 +3322,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
+@@ -2970,6 +3330,8 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
      // wait for the computation to finish (automatically done when obtaining the model output)
      //synchronize();
  
@@ -8931,7 +9837,7 @@ index 89af142..f94a129 100644
      return 0;
  }
  
-@@ -3023,7 +3377,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -3023,7 +3385,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
      const bool has_sampling = !sampling.samplers.empty();
      if (has_sampling) {
          backend_float_count = 2 * n_vocab * n_outputs_max;      // logits + probs
@@ -8940,7 +9846,7 @@ index 89af142..f94a129 100644
      }
  
      if (output_ids.empty()) {
-@@ -3107,6 +3461,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -3107,6 +3469,10 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
          sampling.candidates = {(llama_token *) (base + offset), (size_t)(n_vocab*n_outputs_max)};
          offset += sampling.candidates.size * sizeof(llama_token);
  
@@ -8951,7 +9857,7 @@ index 89af142..f94a129 100644
          // The count vectors keep track of the actual number of logits/probs/candidates
          // copied from the backend for each output row.
  
-@@ -3124,6 +3482,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
+@@ -3124,6 +3490,8 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
          sampling.probs      = {nullptr, 0};
          sampling.sampled    = {nullptr, 0};
          sampling.candidates = {nullptr, 0};
@@ -8960,7 +9866,7 @@ index 89af142..f94a129 100644
  
          sampling.logits_count.clear();
          sampling.probs_count.clear();
-@@ -3213,15 +3573,22 @@ void llama_context::output_reorder() {
+@@ -3213,15 +3581,22 @@ void llama_context::output_reorder() {
              assert(sampling.probs_count.size() > 0);
              assert(sampling.candidates_count.size() > 0);
  
@@ -8986,7 +9892,7 @@ index 89af142..f94a129 100644
                  std::swap(sampling.candidates.data[i0*n_vocab + k], sampling.candidates.data[i1*n_vocab + k]);
              }
  
-@@ -3368,6 +3735,7 @@ ggml_cgraph * llama_context::graph_reserve(
+@@ -3368,6 +3743,7 @@ ggml_cgraph * llama_context::graph_reserve(
          LLAMA_LOG_DEBUG("%s: making n_tokens a multiple of n_seqs - n_tokens = %u, n_seqs = %u, n_outputs = %u\n", __func__, n_tokens, n_seqs, n_outputs);
      }
  
@@ -8994,7 +9900,128 @@ index 89af142..f94a129 100644
      ggml_backend_sched_reset(sched.get());
  
      // when the scheduler is reset, we cannot reuse old graphs, so we reset the previous graph results
-@@ -4767,6 +5135,7 @@ void llama_context::opt_epoch_iter(
+@@ -4285,6 +4661,120 @@ size_t llama_context::state_set_data(const uint8_t * src, size_t size) {
+ 
+ static constexpr uint32_t io_magic = 0xaf143cd8;
+ 
++// Capture the headers and a private device copy before the next decode can reuse the rows.
++struct llama_state_stage : llama_io_write_i {
++    struct row {
++        ggml_tensor * tensor;
++        size_t offset;
++        size_t size;
++        size_t dst;
++    };
++
++    ggml_backend_buffer_ptr buffer;
++    ggml_context_ptr views;
++    std::vector<row> rows;
++    std::vector<uint8_t> headers;
++    std::vector<const ggml_tensor *> copies;
++    size_t total = 0;
++
++    void write(const void * src, size_t n) override {
++        const auto * p = static_cast<const uint8_t *>(src);
++        headers.insert(headers.end(), p, p + n);
++        total += n;
++    }
++
++    void write_tensor(ggml_tensor * t, size_t offset, size_t n) override {
++        if (n) {
++            rows.push_back({t, offset, n, total});
++            total += n;
++        }
++    }
++
++    size_t n_bytes() override { return total; }
++
++    bool capture() {
++        constexpr size_t limit = 96'000'000; // two stages per server
++        if (rows.empty() || total > limit) {
++            return false;
++        }
++        auto * buft = ggml_backend_buffer_get_type(rows.front().tensor->buffer);
++        auto * dev = ggml_backend_buft_get_device(buft);
++        auto * reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
++        if (!reg || buft != ggml_backend_dev_buffer_type(dev) || strcmp(ggml_backend_reg_name(reg), "CUDA") != 0) {
++            return false;
++        }
++
++        views.reset(ggml_init({2*rows.size()*ggml_tensor_overhead(), nullptr, true}));
++        std::vector<const ggml_tensor *> src;
++        std::vector<ggml_tensor *> dst;
++        for (const auto & r : rows) {
++            const auto type = r.tensor->type;
++            if (ggml_backend_buffer_get_type(r.tensor->buffer) != buft || r.size % ggml_type_size(type)) {
++                return false;
++            }
++            const int64_t n = r.size/ggml_type_size(type)*ggml_blck_size(type);
++            src.push_back(ggml_view_1d(views.get(), r.tensor, n, r.offset));
++            dst.push_back(ggml_new_tensor_1d(views.get(), type, n));
++        }
++        const size_t bytes = ggml_backend_alloc_ctx_tensors_from_buft_size(views.get(), buft);
++        if (bytes == 0 || bytes > limit) {
++            return false;
++        }
++        if (!buffer || ggml_backend_buffer_get_type(buffer.get()) != buft || ggml_backend_buffer_get_size(buffer.get()) < bytes) {
++            buffer.reset();
++            buffer.reset(ggml_backend_buft_alloc_buffer(buft, bytes));
++            if (!buffer) {
++                return false;
++            }
++        }
++        auto alloc = ggml_tallocr_new(buffer.get());
++        for (auto * t : dst) {
++            if (ggml_tallocr_alloc(&alloc, t) != GGML_STATUS_SUCCESS) {
++                return false;
++            }
++        }
++        ggml_backend_tensor_copy_n(src.data(), dst.data(), dst.size());
++        copies.assign(dst.begin(), dst.end());
++        return true;
++    }
++};
++
++size_t llama_state_seq_stage(llama_context * ctx, llama_seq_id id, std::shared_ptr<llama_state_stage> & stage) {
++    auto * mem = ctx->get_memory();
++    if (!mem) {
++        return 0;
++    }
++    if (!stage) {
++        stage = std::make_shared<llama_state_stage>();
++    }
++    auto & io = *stage;
++    io.total = 0;
++    io.headers.clear();
++    io.rows.clear();
++    io.copies.clear();
++    ctx->synchronize();
++    io.write(&io_magic, sizeof(io_magic));
++    io.write(&id, sizeof(id));
++    mem->state_write(io, id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++    return io.capture() ? io.total : 0;
++}
++
++void llama_state_seq_finish(const llama_state_stage & io, uint8_t * data, size_t size) {
++    GGML_ASSERT(size == io.total);
++    size_t pos = 0;
++    size_t header = 0;
++    std::vector<size_t> offsets(io.rows.size(), 0), sizes, destinations;
++    for (const auto & r : io.rows) {
++        memcpy(data + pos, io.headers.data() + header, r.dst - pos);
++        header += r.dst - pos;
++        pos = r.dst + r.size;
++        sizes.push_back(r.size);
++        destinations.push_back(r.dst);
++    }
++    memcpy(data + pos, io.headers.data() + header, size - pos);
++    ggml_backend_tensor_get_n(io.copies.data(), data, offsets.data(), sizes.data(), destinations.data(), io.copies.size());
++}
++
+ size_t llama_context::state_seq_get_size(llama_seq_id seq_id, llama_state_seq_flags flags) {
+     llama_io_write_dummy io(flags & LLAMA_STATE_SEQ_FLAGS_ON_DEVICE);
+     try {
+@@ -4767,6 +5257,7 @@ void llama_context::opt_epoch_iter(
                  break;
              }
  
@@ -9002,7 +10029,7 @@ index 89af142..f94a129 100644
              auto * res = get_gf_res_prev();
  
              const auto gparams = graph_params(res, ubatch, mctx.get(), ctx_type_to_graph_type(cparams.ctx_type));
-@@ -5196,11 +5565,17 @@ bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {
+@@ -5196,11 +5687,17 @@ bool llama_set_embeddings_nextn_dev(llama_context * ctx, bool value) {
  }
  
  bool llama_get_embeddings_nextn_rows(llama_context * ctx, int64_t row0, int64_t n_rows, float * out) {
@@ -9022,8 +10049,41 @@ index 89af142..f94a129 100644
  }
  
  bool llama_set_ctx_state_src(llama_context * ctx, llama_context * ctx_src) {
+@@ -5257,6 +5754,16 @@ bool llama_set_sampler(llama_context * ctx, llama_seq_id seq_id, llama_sampler *
+     return ctx->set_sampler(seq_id, smpl);
+ }
+ 
++void llama_set_raw_logits(llama_context * ctx, llama_seq_id seq_id, bool value) {
++    ctx->set_raw_logits(seq_id, value);
++}
++
++float * llama_get_raw_logits_ith(llama_context * ctx, int32_t i) {
++    ctx->synchronize();
++
++    return ctx->get_logits_ith(i);
++}
++
+ llama_token llama_get_sampled_token_ith(llama_context * ctx, int32_t i) {
+     ctx->synchronize();
+ 
+@@ -5377,6 +5884,15 @@ void llama_memory_seq_cp(
+     mem->seq_cp(seq_id_src, seq_id_dst, p0, p1);
+ }
+ 
++void llama_seq_fork(llama_context * ctx, llama_seq_id src, llama_seq_id dst) {
++    auto * mem = ctx->get_memory();
++    if (mem && src != dst) {
++        ctx->synchronize();
++        mem->seq_cp(src, dst, -1, -1);
++        mem->seq_detach(src, dst);
++    }
++}
++
+ void llama_memory_seq_keep(
+         llama_memory_t mem,
+           llama_seq_id seq_id) {
 diff --git a/src/llama-context.h b/src/llama-context.h
-index 3a6bb23..755691b 100644
+index 3a6bb23..c6fb814 100644
 --- a/src/llama-context.h
 +++ b/src/llama-context.h
 @@ -1,6 +1,7 @@
@@ -9034,7 +10094,15 @@ index 3a6bb23..755691b 100644
  #include "llama-ext.h"
  #include "llama-cparams.h"
  #include "llama-graph.h"
-@@ -111,6 +112,9 @@ struct llama_context {
+@@ -14,6 +15,7 @@
+ 
+ #include <array>
+ #include <map>
++#include <set>
+ #include <vector>
+ 
+ struct llama_model;
+@@ -111,6 +113,9 @@ struct llama_context {
      const llama_token * get_sampled_candidates_ith(int32_t idx);
      size_t get_sampled_candidates_count(int32_t idx);
  
@@ -9044,10 +10112,12 @@ index 3a6bb23..755691b 100644
      bool get_causal_attn() const;
  
      void attach_threadpool(
-@@ -299,6 +303,12 @@ public:
+@@ -299,6 +304,14 @@ public:
  
      bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
  
++    void set_raw_logits(llama_seq_id seq_id, bool value);
++
 +    // put another sampler, that builds the same graph, in the place of the current one without a new reserve
 +    void sampler_replace(llama_seq_id seq_id, llama_sampler * sampler);
 +
@@ -9057,7 +10127,7 @@ index 3a6bb23..755691b 100644
  private:
      llm_graph_result * get_gf_res_prev();
  
-@@ -392,11 +402,20 @@ private:
+@@ -392,11 +405,23 @@ private:
          // !samplers.empty() to check if any samplers are active
          std::map<llama_seq_id, llama_sampler *> samplers;
  
@@ -9065,6 +10135,9 @@ index 3a6bb23..755691b 100644
 +        // Servers remove the sampler after each request and usually set one that differs only in the seed for the next.
 +        // samplers points to these; they are dropped when the sequence outputs a token without a sampler.
 +        std::map<llama_seq_id, llama_sampler_ptr> idle;
++
++        // sequences whose raw logits are copied although they have a sampler
++        std::set<llama_seq_id> raw;
 +
          buffer_view<float>       logits     = {nullptr, 0};
          buffer_view<llama_token> sampled    = {nullptr, 0};
@@ -9078,7 +10151,7 @@ index 3a6bb23..755691b 100644
          std::vector<uint32_t> logits_count;
          std::vector<uint32_t> probs_count;
          std::vector<uint32_t> candidates_count;
-@@ -493,6 +512,30 @@ private:
+@@ -493,6 +518,30 @@ private:
  
      llm_graph_result * gf_res_prev_active = nullptr;
  
@@ -9125,8 +10198,37 @@ index 1f7725c..b34b553 100644
      bool no_perf;
      bool op_offload;
      bool kv_unified;
+diff --git a/src/llama-ext.h b/src/llama-ext.h
+index 112d061..1f8d6de 100644
+--- a/src/llama-ext.h
++++ b/src/llama-ext.h
+@@ -9,6 +9,7 @@
+ 
+ #include <cstdint>
+ #include <map>
++#include <memory>
+ #include <string>
+ #include <vector>
+ 
+@@ -46,8 +47,16 @@ LLAMA_API int32_t llama_batch_ext_add_embd_tensor(
+ // FIXME temporary function for better error messages
+ LLAMA_API bool llama_arch_supports_save(llm_arch arch);
+ 
++// Share all KV rows, but allow either sequence to roll back immediately.
++LLAMA_API void llama_seq_fork(llama_context * ctx, llama_seq_id src, llama_seq_id dst);
++
+ LLAMA_API bool llama_uses_kv_rows(const struct llama_context * ctx);
+ 
++// A stage can be reused after finish returns. A zero size asks the caller to use the normal host writer.
++struct llama_state_stage;
++LLAMA_API size_t llama_state_seq_stage(llama_context * ctx, llama_seq_id id, std::shared_ptr<llama_state_stage> & stage);
++LLAMA_API void llama_state_seq_finish(const llama_state_stage & stage, uint8_t * data, size_t size);
++
+ // Make the layer inputs enabled with llama_set_embeddings_layer_inp() read the input of the layer's attention
+ // instead of the layer input. Returns false if the model has no such tap (only hyper-connection models do).
+ LLAMA_API bool llama_set_embeddings_layer_inp_attn(struct llama_context * ctx, bool value);
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
-index 0605fad..49f2a17 100644
+index 0605fad..6ef7820 100644
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
 @@ -6,6 +6,7 @@
@@ -9287,18 +10389,22 @@ index 0605fad..49f2a17 100644
  llm_graph_input_i * llm_graph_result::add_input(llm_graph_input_ptr input) {
      inputs.emplace_back(std::move(input));
      return inputs.back().get();
-@@ -2016,6 +2110,10 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
+@@ -2016,6 +2110,14 @@ ggml_tensor * llm_graph_context::build_lora_mm_id(
  
      set_prec_mm_id(res, w);
  
-+    if (ubatch.n_tokens > 1 && ubatch.n_seqs_unq == ubatch.n_tokens) {
++    // Several users in one step. The same holds when each of them checks guesses, so with more than one token per user: every token then has
++    // an output, which a question being read never has. LLAMA_MOE_FEW_GUESS=0 leaves those steps on the general path.
++    static const bool few_guess = [] { const char * v = getenv("LLAMA_MOE_FEW_GUESS"); return v == nullptr || atoi(v) != 0; }();
++    const bool        guesses   = few_guess && ubatch.n_seqs_unq > 1 && ubatch.n_tokens <= 32 && (uint32_t) n_outputs == ubatch.n_tokens;
++    if (ubatch.n_tokens > 1 && (ubatch.n_seqs_unq == ubatch.n_tokens || guesses)) {
 +        ggml_mul_mat_set_hint(res, GGML_HINT_TOKEN_PER_SEQ);
 +    }
 +
      if (slots != nullptr && cached) {
          moe_cache->set_matmul_backend(*this, res, w, il);
      }
-@@ -4855,6 +4953,7 @@ void llm_graph_context::build_sampling() const {
+@@ -4855,6 +4957,7 @@ void llm_graph_context::build_sampling() const {
      outs[0] = res->t_logits;
  
      auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
@@ -9306,7 +10412,7 @@ index 0605fad..49f2a17 100644
      res->add_input(std::move(inp_sampling));
  
      std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
-@@ -4873,8 +4972,41 @@ void llm_graph_context::build_sampling() const {
+@@ -4873,8 +4976,41 @@ void llm_graph_context::build_sampling() const {
      // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
      GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
  
@@ -9349,7 +10455,7 @@ index 0605fad..49f2a17 100644
  
      for (const auto & entry : samplers) {
          if (entry.second->iface->backend_reset) {
-@@ -4887,6 +5019,10 @@ void llm_graph_context::build_sampling() const {
+@@ -4887,6 +5023,10 @@ void llm_graph_context::build_sampling() const {
      // every sampler builds n_outputs_max_per_seq chains, like the reserve, so the graph keeps its topology
      // whatever rows the ubatch outputs: a chain without a row works on the first row and is not selected
      for (const auto & [seq_id, sampler] : samplers) {
@@ -9360,7 +10466,7 @@ index 0605fad..49f2a17 100644
          const auto it = sampling_rows.find(seq_id);
          const auto & rows = it != sampling_rows.end() ? it->second : no_rows;
  
-@@ -4947,6 +5083,8 @@ void llm_graph_context::build_sampling() const {
+@@ -4947,6 +5087,8 @@ void llm_graph_context::build_sampling() const {
          }
      }
  
@@ -9655,6 +10761,110 @@ index d72eee1..1ccc76e 100644
          fill_mask((ggml_fp16_t *) pool_mask->data);
      } else {
          fill_mask((float *) pool_mask->data);
+diff --git a/src/llama-memory-hybrid-iswa.h b/src/llama-memory-hybrid-iswa.h
+index 52c885a..db29e8c 100644
+--- a/src/llama-memory-hybrid-iswa.h
++++ b/src/llama-memory-hybrid-iswa.h
+@@ -62,6 +62,7 @@ public:
+ 
+     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
++    void seq_detach(llama_seq_id src, llama_seq_id dst) override { mem_recr->seq_detach(src, dst); }
+     void seq_keep(llama_seq_id seq_id)                                                          override;
+     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
+     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
+diff --git a/src/llama-memory-hybrid.h b/src/llama-memory-hybrid.h
+index b4df21f..b5ebb90 100644
+--- a/src/llama-memory-hybrid.h
++++ b/src/llama-memory-hybrid.h
+@@ -63,6 +63,7 @@ public:
+ 
+     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
++    void seq_detach(llama_seq_id src, llama_seq_id dst) override { mem_recr->seq_detach(src, dst); }
+     void seq_keep(llama_seq_id seq_id)                                                          override;
+     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
+     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
+diff --git a/src/llama-memory-recurrent.cpp b/src/llama-memory-recurrent.cpp
+index cb00a9f..be9bccb 100644
+--- a/src/llama-memory-recurrent.cpp
++++ b/src/llama-memory-recurrent.cpp
+@@ -344,6 +344,50 @@ void llama_memory_recurrent::seq_cp(llama_seq_id seq_id_src, llama_seq_id seq_id
+     }
+ }
+ 
++void llama_memory_recurrent::seq_detach(llama_seq_id src, llama_seq_id dst) {
++    GGML_ASSERT((uint32_t) src < size && (uint32_t) dst < size);
++    const int32_t tail = cells[src].tail;
++    if (tail < 0) {
++        return;
++    }
++
++    auto & from = cells[tail];
++    GGML_ASSERT(from.has_seq_id(dst) && from.has_seq_id(src));
++    const auto it = std::find_if(cells.begin(), cells.end(), [](const mem_cell & c) { return c.is_empty(); });
++    GGML_ASSERT(it != cells.end());
++    const int32_t row = it - cells.begin();
++
++    // The current row may be in a rollback plane. Copy the replay inputs with it.
++    const uint32_t origin = rs_idx[src]*size + (from.src >= 0 ? from.src : tail);
++    std::vector<const ggml_tensor *> reads;
++    std::vector<ggml_tensor *> writes;
++    ggml_context_ptr ctx(ggml_init({12*r_l.size()*ggml_tensor_overhead(), nullptr, true}));
++    for (auto * layers : {&r_l, &s_l, &p_l, &spk_l, &spv_l, &spgb_l}) {
++        for (auto * t : *layers) {
++            if (t == nullptr) {
++                continue;
++            }
++            auto * a = ggml_view_1d(ctx.get(), t, t->ne[0], origin*t->nb[1]);
++            auto * b = ggml_view_1d(ctx.get(), t, t->ne[0], row*t->nb[1]);
++            GGML_ASSERT(ggml_backend_view_init(a) == GGML_STATUS_SUCCESS);
++            GGML_ASSERT(ggml_backend_view_init(b) == GGML_STATUS_SUCCESS);
++            reads.push_back(a);
++            writes.push_back(b);
++        }
++    }
++    ggml_backend_tensor_copy_n(reads.data(), writes.data(), reads.size());
++
++    from.seq_id.erase(dst);
++    it->seq_id.insert(dst);
++    it->pos     = from.pos;
++    it->src     = row;
++    it->rs_max  = 0;
++    it->rs_pend = from.rs_pend;
++    cells[dst].tail = row;
++    set_rs_idx(dst, 0);
++    ++used;
++}
++
+ void llama_memory_recurrent::seq_keep(llama_seq_id seq_id) {
+     uint32_t new_head = size;
+ 
+diff --git a/src/llama-memory-recurrent.h b/src/llama-memory-recurrent.h
+index f444b9b..5c15c02 100644
+--- a/src/llama-memory-recurrent.h
++++ b/src/llama-memory-recurrent.h
+@@ -47,6 +47,7 @@ public:
+ 
+     bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) override;
+     void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) override;
++    void seq_detach(llama_seq_id src, llama_seq_id dst) override;
+     void seq_keep(llama_seq_id seq_id)                                                          override;
+     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
+     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
+diff --git a/src/llama-memory.h b/src/llama-memory.h
+index 37d01ed..7764ae4 100644
+--- a/src/llama-memory.h
++++ b/src/llama-memory.h
+@@ -141,6 +141,8 @@ struct llama_memory_i {
+ 
+     virtual bool seq_rm  (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1) = 0;
+     virtual void seq_cp  (llama_seq_id seq_id_src, llama_seq_id seq_id_dst, llama_pos p0, llama_pos p1) = 0;
++    // After a whole-sequence copy, give the destination its own rollback state.
++    virtual void seq_detach(llama_seq_id, llama_seq_id) {}
+     virtual void seq_keep(llama_seq_id seq_id) = 0;
+     virtual void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) = 0;
+     virtual void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) = 0;
 diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
 index 74e56ef..d828f92 100644
 --- a/src/llama-model-loader.cpp
@@ -9729,7 +10939,7 @@ index 68d295d..2745e44 100644
      std::vector<std::string> decision_labels;
  
 diff --git a/src/llama-sampler.cpp b/src/llama-sampler.cpp
-index d8cd441..8c293a5 100644
+index d8cd441..b165bd7 100644
 --- a/src/llama-sampler.cpp
 +++ b/src/llama-sampler.cpp
 @@ -5,9 +5,11 @@
@@ -9864,7 +11074,22 @@ index d8cd441..8c293a5 100644
          ggml_set_name(data->candidates, "top_k_candidates");
      } else {
          data->candidates = top_k;
-@@ -4036,6 +4094,153 @@ static struct llama_sampler_i llama_sampler_logit_bias_i = {
+@@ -2806,6 +2864,14 @@ static struct llama_sampler * llama_sampler_init_grammar_impl(
+     );
+ }
+ 
++bool llama_sampler_grammar_is_waiting(const struct llama_sampler * smpl) {
++    if (!smpl || smpl->iface != &llama_sampler_grammar_i) {
++        return false;
++    }
++    const auto * ctx = (const llama_sampler_grammar *) smpl->ctx;
++    return !ctx->grammar || ctx->grammar->awaiting_trigger;
++}
++
+ struct llama_sampler * llama_sampler_init_grammar(
+         const struct llama_vocab * vocab,
+                       const char * grammar_str,
+@@ -4036,6 +4102,153 @@ static struct llama_sampler_i llama_sampler_logit_bias_i = {
      /* .copy_state        = */ llama_sampler_backend_copy_state<llama_sampler_logit_bias>,
  };
  
@@ -11187,7 +12412,7 @@ index 6ccf520..0b99a71 100644
      cur.resize(n_logits);
      if (sampled_ids) {
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 7907794..d56b597 100644
+index 7907794..65230e3 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
 @@ -1,4 +1,5 @@
@@ -11206,7 +12431,43 @@ index 7907794..d56b597 100644
      llama_tokens spec_prompt;
      std::vector<int32_t> spec_i_batch;
      common_prompt_checkpoint spec_ckpt;
-@@ -1193,6 +1197,9 @@ private:
+@@ -507,6 +511,7 @@ struct server_slot {
+         n_predict_max = -1;
+ 
+         llama_set_sampler(ctx_tgt, id, nullptr);
++        llama_set_raw_logits(ctx_tgt, id, false);
+ 
+         // clear alora start
+         alora_invocation_start = -1;
+@@ -920,15 +925,25 @@ struct server_slot {
+         other.prompt = prompt.clone();
+     }
+ 
+-    // the other slot continues from the first n_tokens tokens, no data is copied: the cells are shared
++    // the other slot continues from the first n_tokens tokens with shared KV rows
+     // only for a unified KV cache, see can_share_prompt
+     void copy_prefix_to(server_slot & other, int32_t n_tokens, bool exact) {
+         mem.seq_rm(other.id, -1, -1);
+ 
+         other.prompt.tokens = prompt.tokens.clone();
++        prompt.wait_checkpoints();
+         other.prompt.checkpoints = prompt.checkpoints;
+ 
+-        if (exact || n_tokens == prompt.n_tokens()) {
++        if (exact && spec) {
++            llama_seq_fork(ctx_tgt, id, other.id);
++            if (ctx_dft) {
++                llama_seq_fork(ctx_dft, id, other.id);
++            }
++            std::vector<uint8_t> data;
++            if (common_speculative_get_state(spec, id, data)) {
++                common_speculative_set_state(spec, other.id, data);
++            }
++        } else if (exact || n_tokens == prompt.n_tokens()) {
+             // the receiving slot restores the checkpoint before trimming the KV
+             mem.seq_cp(id, other.id, -1, -1);
+         } else {
+@@ -1193,6 +1208,9 @@ private:
  
      common_speculative_ptr spec;
  
@@ -11216,7 +12477,159 @@ index 7907794..d56b597 100644
      bool add_bos_token = true;
  
      int32_t n_ctx; // total context for all clients / slots
-@@ -3877,6 +3884,8 @@ private:
+@@ -1255,6 +1273,12 @@ private:
+ 
+     void destroy() {
+         flush_prompt_cache();
++        for (auto & job : checkpoint_jobs) {
++            if (job.result.valid()) {
++                job.result.wait();
++            }
++            job = {};
++        }
+ 
+         spec.reset();
+         spec_init.reset();
+@@ -1658,9 +1682,11 @@ private:
+             };
+             share_prompt_exact = is_exact(ctx_tgt_seq_rm_type) || (ctx_dft && is_exact(ctx_dft_seq_rm_type));
+ 
+-            // TODO: test the memory with a bounded rollback (RS), then enable it
+-            const auto is_supported = [](common_context_seq_rm_type type) {
+-                return type == COMMON_CONTEXT_SEQ_RM_TYPE_PART || type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
++            const char * env = getenv("LLAMA_SHARE_PROMPT_GUESS");
++            const bool share_rs = !env || atoi(env) != 0;
++            const auto is_supported = [share_rs](common_context_seq_rm_type type) {
++                return type == COMMON_CONTEXT_SEQ_RM_TYPE_PART || type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL ||
++                       (share_rs && type == COMMON_CONTEXT_SEQ_RM_TYPE_RS);
+             };
+ 
+             const char * reason = nullptr;
+@@ -2053,22 +2079,38 @@ private:
+             slot.n_tokens_split = -1;
+         }
+ 
++        std::vector<server_slot *> waiting;
+         for (auto & slot : slots) {
+-            if (slot.state != SLOT_STATE_WAIT_OTHER || slot.id_slot_donor == -1) {
+-                continue;
++            if (slot.state == SLOT_STATE_WAIT_OTHER && slot.id_slot_donor != -1) {
++                waiting.push_back(&slot);
+             }
++        }
++
++        // the latest task first: a slot that waits still holds its old tokens, and a later task can be waiting for them
++        std::sort(waiting.begin(), waiting.end(), [](const server_slot * a, const server_slot * b) {
++            return a->task->id > b->task->id;
++        });
+ 
++        for (server_slot * ptr : waiting) {
++            server_slot & slot  = *ptr;
+             server_slot & donor = *get_slot_by_id(slot.id_slot_donor);
+ 
+             const bool same_task = donor.is_processing() && donor.task->id == slot.id_task_donor;
++            if (same_task && (donor.spec_is_replay || !donor.spec_draft.empty())) {
++                continue;
++            }
+             const bool is_pending = same_task &&
+                 (donor.state == SLOT_STATE_WAIT_OTHER || donor.state == SLOT_STATE_STARTED || donor.state == SLOT_STATE_PROCESSING_PROMPT);
+ 
+             const int32_t n_donor = same_task && are_lora_equal(donor.lora, slot.lora)
+                 ? donor.prompt.get_shareable_prefix(slot.task->tokens, share_prompt_exact) : 0;
+ 
++            // the tokens were in the donor when this slot was assigned, but they are not part of its new prompt:
++            // once the donor has replaced them they do not come back, and both slots would wait forever
++            const bool will_come = is_pending && donor.task->tokens.get_common_prefix(slot.task->tokens) >= (size_t) slot.n_tokens_donor;
++
+             const bool past_split = donor.state == SLOT_STATE_PROCESSING_PROMPT && donor.prompt.n_tokens() > slot.n_tokens_donor;
+-            if (is_pending && n_donor < slot.n_tokens_donor && !past_split) {
++            if (will_come && n_donor < slot.n_tokens_donor && !past_split) {
+                 // the nearest split first, the donor goes on to the next one after the copy
+                 if (share_prompt_exact && (donor.n_tokens_split == -1 || donor.n_tokens_split > slot.n_tokens_donor)) {
+                     donor.n_tokens_split = slot.n_tokens_donor;
+@@ -2318,6 +2360,15 @@ private:
+ 
+         // initialize samplers
+         if (task.need_sampling()) {
++            // the backend picks the tokens of requests with tools, a grammar or a reasoning budget too, see common_sampler_prepare() in pre_decode()
++            static const bool constrained = [] { const char * v = getenv("LLAMA_SAMPLE_CONSTRAINED"); return !v || atoi(v) != 0; }();
++            task.params.sampling.backend_constrained = constrained && task.type != SERVER_TASK_TYPE_TTS && task.type != SERVER_TASK_TYPE_REALTIME;
++
++            // several answers to one prompt start from the same row, where the backend picks only one token
++            if (task.params.n_cmpl > 1 || task.is_child()) {
++                task.params.sampling.backend_sampling = false;
++            }
++
+             try {
+                 slot.smpl.reset(common_sampler_init(model_tgt, task.params.sampling));
+             } catch (std::exception & e) {
+@@ -2980,6 +3031,45 @@ private:
+     }
+ 
+     // n_tokens_cur: the number of tokens added to the batch for the current slot
++    struct checkpoint_job {
++        std::shared_ptr<llama_state_stage> stage;
++        std::shared_future<common_state_data> result;
++    } checkpoint_jobs[2];
++
++    bool stage_checkpoint(common_prompt_checkpoint & ckpt, llama_seq_id id) {
++        static const bool enabled = [] {
++            const char * env = getenv("LLAMA_CHECKPOINT_BACKGROUND");
++            return !env || atoi(env) != 0;
++        }();
++        if (!enabled) {
++            return false;
++        }
++        for (auto & job : checkpoint_jobs) {
++            if (job.result.valid() && job.result.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
++                continue;
++            }
++            job.result = {};
++            const size_t size = llama_state_seq_stage(ctx_tgt, id, job.stage);
++            if (!size) {
++                return false;
++            }
++            try {
++                job.result = std::async(std::launch::async, [snapshot = job.stage, size]() mutable {
++                    auto stage = std::move(snapshot);
++                    common_state_data data(size);
++                    llama_state_seq_finish(*stage, data.data(), size);
++                    return data;
++                });
++            } catch (const std::system_error &) {
++                return false;
++            }
++            ckpt.pending_size = size;
++            ckpt.pending_tgt = job.result;
++            return true;
++        }
++        return false;
++    }
++
+     void create_checkpoint(server_slot & slot, const int64_t n_tokens_cur, llama_pos pos_min, llama_pos pos_max) {
+         const int id_task = slot.task->id;
+ 
+@@ -3044,7 +3134,9 @@ private:
+         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
+         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
+ 
+-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++        if (!stage_checkpoint(cur, slot.id)) {
++            cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
++        }
+         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+         // stash the draft's speculative state with the checkpoint
+         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+@@ -3117,7 +3209,7 @@ private:
+             ckpt_write(ofs, &cur.n_tokens, sizeof(cur.n_tokens), n_written);
+             ckpt_write(ofs, &cur.pos_min,  sizeof(cur.pos_min),  n_written);
+             ckpt_write(ofs, &cur.pos_max,  sizeof(cur.pos_max),  n_written);
+-            ckpt_write_buf(ofs, cur.data_tgt,  n_written);
++            ckpt_write_buf(ofs, cur.target(),  n_written);
+             ckpt_write_buf(ofs, cur.data_dft,  n_written);
+             ckpt_write_buf(ofs, cur.data_spec, n_written);
+         }
+@@ -3877,6 +3969,8 @@ private:
              }
          }
  
@@ -11225,7 +12638,22 @@ index 7907794..d56b597 100644
          try {
              scoped_timer t(t_pre_decode, n_pre_decode);
              pre_decode();
-@@ -4184,6 +4193,7 @@ private:
+@@ -3888,6 +3982,14 @@ private:
+             return;
+         }
+ 
++        // the steps in which a grammar may refuse the token that the backend picks need the raw logits as well.
++        // A replayed draft can end in the token that starts the grammar
++        iterate(slots, [&](server_slot & slot) {
++            if (slot.smpl && slot.is_processing()) {
++                common_sampler_prepare(slot.smpl.get(), ctx_tgt, slot.id, slot.spec_is_replay);
++            }
++        });
++
+         // note: TTS slots bypass the shared batch entirely
+         try {
+             process_tts_slots();
+@@ -4184,6 +4286,7 @@ private:
  
                      // stale candidates: a replay never reads them, a new draft refills them
                      slot.spec_draft_q.clear();
@@ -11233,7 +12661,7 @@ index 7907794..d56b597 100644
  
                      if (!slot.spec_draft.empty()) {
                          // we have a previous (partial) draft to reuse
-@@ -4214,6 +4224,7 @@ private:
+@@ -4214,6 +4317,7 @@ private:
                              /* .prompt   = */ &slot.spec_prompt,
                              /* .result   = */ &slot.spec_draft,
                              /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
@@ -11241,7 +12669,7 @@ index 7907794..d56b597 100644
                              /* .temp     = */ slot.task->params.sampling.temp,
                              /* .seed     = */ slot.task->params.sampling.seed,
                          };
-@@ -4226,9 +4237,37 @@ private:
+@@ -4226,9 +4330,37 @@ private:
  
          // generate the actual drafts (if any)
          if (!drafting.empty()) {
@@ -11279,7 +12707,7 @@ index 7907794..d56b597 100644
          }
  
          // make checkpoints if needed
-@@ -4263,6 +4302,7 @@ private:
+@@ -4263,6 +4395,7 @@ private:
                      //const int64_t t_start = ggml_time_us();
  
                      ckpt.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
@@ -11287,7 +12715,7 @@ index 7907794..d56b597 100644
  
                      //const int64_t t_total = ggml_time_us() - t_start;
                      //printf("checkpoint total: %f ms\n", t_total / 1000.0);
-@@ -4279,11 +4319,15 @@ private:
+@@ -4279,11 +4412,15 @@ private:
              }
          });
  
@@ -11303,7 +12731,7 @@ index 7907794..d56b597 100644
          // process in chunks of params.n_batch
          int32_t n_batch  = llama_n_batch(ctx_tgt);
          int32_t n_ubatch = llama_n_ubatch(ctx_tgt);
-@@ -5095,12 +5139,16 @@ private:
+@@ -5095,12 +5232,16 @@ private:
          // yield to the queue, so we can still handle metrics tasks while decoding
          // note: the sync is done here too, so that the wait is also covered by the yield
          int ret = 0;
@@ -11320,7 +12748,7 @@ index 7907794..d56b597 100644
  
          if (ret != 0) {
              // a failing batch is retried in halves, so with a single token the one at `off` is the one that cannot
-@@ -5172,9 +5220,13 @@ private:
+@@ -5172,9 +5313,13 @@ private:
          //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
          if (spec) {
              bool ok = true;
@@ -11334,7 +12762,7 @@ index 7907794..d56b597 100644
  
              if (!ok) {
                  SRV_ERR("%s", "failed to process speculative batch\n");
-@@ -5302,6 +5354,7 @@ private:
+@@ -5302,6 +5447,7 @@ private:
              const int64_t t_now = ggml_time_us();
  
              slot.stats.n_gen += 1;
@@ -11342,7 +12770,7 @@ index 7907794..d56b597 100644
  
              if (slot.stats.n_gen == 1) {
                  slot.stats.update_prompt_last();
-@@ -5349,7 +5402,9 @@ private:
+@@ -5349,7 +5495,9 @@ private:
  
              // verify and try to accept the draft
              {
@@ -11352,7 +12780,7 @@ index 7907794..d56b597 100644
  
                  GGML_ASSERT(spec_i_batch.size() == n_draft + 1);
                  GGML_ASSERT(slot.spec_draft_q.empty() || (slot.spec_draft_q.size() == slot.spec_draft.size()));
-@@ -5373,6 +5428,7 @@ private:
+@@ -5373,6 +5521,7 @@ private:
                  }
  
                  GGML_ASSERT(accepted.size() >= 1);
@@ -11360,7 +12788,7 @@ index 7907794..d56b597 100644
  
                  const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
  
-@@ -5388,6 +5444,8 @@ private:
+@@ -5388,6 +5537,8 @@ private:
                              SLT_INF(slot, "accepted %2zu/%2zu draft tokens (restore checkpoint)\n", accepted.size() - 1, slot.spec_draft.size());
                          }
  
@@ -11369,7 +12797,7 @@ index 7907794..d56b597 100644
                          // partial acceptance is not supported by the context -> truncate the draft and restore the state
                          slot.spec_is_replay = true;
                          slot.spec_draft = std::move(accepted);
-@@ -5416,6 +5474,8 @@ private:
+@@ -5416,6 +5567,8 @@ private:
                  }
  
                  common_speculative_accept(spec.get(), slot.id, accepted.size() - 1);
@@ -11378,7 +12806,7 @@ index 7907794..d56b597 100644
  
                  slot.spec_draft = std::move(accepted);
              }
-@@ -5449,7 +5509,9 @@ private:
+@@ -5449,7 +5602,9 @@ private:
              slot.sampled = ids.back(); // last accepted token
              SLT_DBG(slot, "add accepted tokens: sampled=%d, ids.size=%zu, n_draft=%zu\n", slot.sampled, ids.size(), n_draft);
  
@@ -11388,7 +12816,7 @@ index 7907794..d56b597 100644
  
              for (size_t i = 0; i < ids.size(); ++i) {
                  completion_token_output result;
-@@ -5478,6 +5540,8 @@ private:
+@@ -5478,6 +5633,8 @@ private:
  
              SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
          });
@@ -11397,7 +12825,7 @@ index 7907794..d56b597 100644
      }
  
      // context size of a single slot, capped by --kv-unified-per-slot and by the training context of the model
-@@ -6057,6 +6121,7 @@ static json get_res_model_info(const server_context_meta & meta) {
+@@ -6057,6 +6214,7 @@ static json get_res_model_info(const server_context_meta & meta) {
              meta.model_output_modalities)},
          {"created",  std::time(0)},
          {"owned_by", "llamacpp"},
@@ -11518,6 +12946,61 @@ index 2e3f628..8671171 100644
      // callback functions
      std::function<bool(server_task &&, bool)> callback_new_task;
      std::function<void(void)>                 callback_update_slots;
+diff --git a/tools/server/server-slot-sched.cpp b/tools/server/server-slot-sched.cpp
+index 4c5b980..319b244 100644
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -331,6 +331,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+         return false;
+     }
+ 
++    state.prompt.wait_checkpoints();
+     const auto checkpoints = select_checkpoints(state.prompt);
+     const std::string name = make_name(compat, tokens.get_hash());
+ 
+@@ -350,7 +351,7 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+     header.size_drft     = state.data.drft.size();
+ 
+     for (const auto & ckpt : checkpoints) {
+-        header.size_checkpoints += sizeof(server_cache_disk_checkpoint) + ckpt->data_tgt.size() + ckpt->data_dft.size() + ckpt->data_spec.size();
++        header.size_checkpoints += sizeof(server_cache_disk_checkpoint) + ckpt->target().size() + ckpt->data_dft.size() + ckpt->data_spec.size();
+     }
+ 
+     const size_t size_file = sizeof(header) + header.size_tokens + header.size_main + header.size_drft + header.size_checkpoints;
+@@ -395,12 +396,12 @@ bool server_prompt_cache_disk::save(const server_prompt_cache_state & state) {
+             ckpt_header.n_tokens  = ckpt->n_tokens;
+             ckpt_header.pos_min   = ckpt->pos_min;
+             ckpt_header.pos_max   = ckpt->pos_max;
+-            ckpt_header.size_tgt  = ckpt->data_tgt.size();
++            ckpt_header.size_tgt  = ckpt->target().size();
+             ckpt_header.size_dft  = ckpt->data_dft.size();
+             ckpt_header.size_spec = ckpt->data_spec.size();
+ 
+             write_bytes(out, &ckpt_header, sizeof(ckpt_header));
+-            write_bytes(out, ckpt->data_tgt.data(), ckpt->data_tgt.size());
++            write_bytes(out, ckpt->target().data(), ckpt->target().size());
+             write_bytes(out, ckpt->data_dft.data(), ckpt->data_dft.size());
+             write_bytes(out, ckpt->data_spec.data(), ckpt->data_spec.size());
+         }
+diff --git a/tools/server/server-slot-sched.h b/tools/server/server-slot-sched.h
+index 3b905ac..20cba6c 100644
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -47,7 +47,14 @@ struct server_prompt {
+         return tokens.size();
+     }
+ 
++    void wait_checkpoints() const {
++        for (const auto & checkpoint : checkpoints) {
++            checkpoint->target();
++        }
++    }
++
+     server_prompt clone() const {
++        wait_checkpoints();
+         return server_prompt {
+             tokens.clone(),
+             checkpoints,
 diff --git a/tools/server/server-spec-depth.h b/tools/server/server-spec-depth.h
 new file mode 100644
 index 0000000..8b80e8e

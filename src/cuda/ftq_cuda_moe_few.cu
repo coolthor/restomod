@@ -167,7 +167,7 @@ static __device__ __forceinline__ float glu(uint32_t op, float g, float u, float
  * W warps share the columns; every warp step covers 32 columns. M tokens are served per pass over the weights.
  * G * 32 is the largest number of pairs.
  */
-template<int NC, int W, int M, int MIN_BLOCKS, int G = 2, bool SINGLE = false>
+template<int NC, int W, int M, int MIN_BLOCKS, int G = 2, bool FIXED = false>
 __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_kernel(
     Bank bg, Bank bu, const uint32_t *lut_src, uint32_t n_experts, uint32_t n_pairs, uint32_t top_k, uint32_t steps,
     bool share, const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s, const float *d_x, ptrdiff_t x_tok_s,
@@ -182,10 +182,11 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_kernel(
     wait_for_previous_kernel();
     allow_next_kernel();
 
-    if constexpr (SINGLE) {
-        share = false;
+    constexpr bool SINGLE = FIXED && M == 1;
+    if constexpr (FIXED) {
+        share = M > 1;
         top_k = 8u;
-        steps = 4u;
+        steps = 64u / W;
     }
     /* Every warp finds the pairs that use the same expert. */
     int32_t id;
@@ -643,7 +644,7 @@ uint32_t glu_max_tokens() {
     return uint32_t(n < 1 ? 1 : n > int(GLU_MAX_TOKENS) ? int(GLU_MAX_TOKENS) : n);
 }
 
-/* Only measured for, and by default only used on, compute capability 9.0 and up. */
+bool sm75(const ftq_cuda_ctx *ctx) { return ctx && ctx->prop.major == 7 && ctx->prop.minor == 5; }
 bool switched_on(const ftq_cuda_ctx *ctx) { return ctx && env_on("FTQ_MOE_FEW", ctx->prop.major >= 9); }
 
 void log_launch(const char *what, unsigned tokens, unsigned nc, unsigned warps) {
@@ -705,7 +706,10 @@ namespace ftq_few {
 bool launch_glu(const ftq_cuda_ctx *ctx, const GluCall &c, cudaStream_t stream, ftq_status *st) {
     const ::ftq_cuda_moe_table *g = c.gate, *u = c.up;
     const uint64_t pairs = uint64_t(c.n_tokens) * c.top_k;
-    if (!switched_on(ctx) || c.n_tokens < 1u || c.n_tokens > glu_max_tokens() || c.top_k < 1u || pairs > 256u) return false;
+    const bool fixed = sm75(ctx) && env_on("FTQ_TI_FIXED_GLU");
+    const bool ti = sm75(ctx) && c.n_tokens >= (fixed ? 1u : 2u) && c.n_tokens <= 8u && c.top_k == 8u &&
+                    u && u->cols == 2048u && u->rows == 512u && env_on("FTQ_TI_GLU");
+    if (!(ti ? env_on("FTQ_MOE_FEW") : switched_on(ctx)) || c.n_tokens < 1u || c.n_tokens > glu_max_tokens() || c.top_k < 1u || pairs > 256u) return false;
     if (c.n_tokens <= 8u && pairs > 64u) return false;
     if (!table_ok(g) || !table_ok(u) || g->uniform_nc != u->uniform_nc || g->uniform_lut_h2 != u->uniform_lut_h2 ||
         g->max_slots != u->max_slots || g->rows != u->rows || g->cols != u->cols) return false;
@@ -715,7 +719,7 @@ bool launch_glu(const ftq_cuda_ctx *ctx, const GluCall &c, cudaStream_t stream, 
     const dim3 grid(u->rows / 16u, unsigned(pairs));
     const unsigned units = grid.x * grid.y, sms = ctx->sm_count;
     const char *share_env = std::getenv("FTQ_MOE_FEW_SHARE");
-    const int share_n = share_env ? std::atoi(share_env) : c.n_tokens > 4u ? 4 : 1; /* measured, see the header */
+    const int share_n = share_env ? std::atoi(share_env) : c.n_tokens > 4u ? 4 : ti ? 2 : 1;
     const bool share = c.n_tokens > 1u && (share_n > 1 || pairs > 64u);
     const unsigned step_pairs = u->cols / 32u;
     dispatch_rate<RateList<RateTag<32, 0>, RateTag<40, 0>>>(u->uniform_nc, 0u, [&](auto rate) {
@@ -744,7 +748,11 @@ bool launch_glu(const ftq_cuda_ctx *ctx, const GluCall &c, cudaStream_t stream, 
             return;
         }
         /* many pairs: always shared, 4 tokens per pass (8 are not faster), 4 warps as there are more than enough blocks */
-        if (ctx->prop.major >= 9 && c.n_tokens == 1u && c.top_k == 8u && u->cols == 2048u &&
+        if (ti && c.n_tokens == 1u && warps == 8u) {
+            go(moe_few_glu_kernel<NC, 8, 1, 4, 1, true>, 8u);
+        } else if (ti && c.n_tokens == 2u && warps == 4u && m == 2 && fixed) {
+            go(moe_few_glu_kernel<NC, 4, 2, 6, 1, true>, 4u);
+        } else if (ctx->prop.major >= 9 && c.n_tokens == 1u && c.top_k == 8u && u->cols == 2048u &&
             warps == 16u && env_on("FTQ_MOE_FEW_SINGLE")) {
             go(moe_few_glu_kernel<NC, 16, 1, 2, 2, true>, 16u);
         } else if (pairs > 128u) go(moe_few_glu_kernel<NC, 4, 4, 5, 8>, 4u);
@@ -789,10 +797,16 @@ bool launch_mat(const ftq_cuda_ctx *ctx, const MatCall &c, cudaStream_t stream, 
 
 bool launch_reduce(const ftq_cuda_ctx *ctx, const ReduceCall &c, cudaStream_t stream, ftq_status *st) {
     const ::ftq_cuda_moe_table *w = c.tbl;
-    if (!switched_on(ctx) || c.n_tokens < 1u || c.n_tokens > 8u || c.top_k != 8u || !table_ok(w)) return false;
+    const bool ti = sm75(ctx) && w && w->cols == 512u && w->rows == 2048u && c.n_tokens <= 4u && env_on("FTQ_TI_DOWN");
+    if (!(ti ? env_on("FTQ_MOE_FEW") : switched_on(ctx)) || c.n_tokens < 1u || c.n_tokens > 8u || c.top_k != 8u || !table_ok(w)) return false;
     if (w->cols < 128u || w->cols % 128u != 0u || (reinterpret_cast<uintptr_t>(c.x) & 15u) != 0u ||
         (c.x_tok_s & 3) != 0 || (c.x_slot_s & 3) != 0) return false;
 
+    // Outside graph capture one token may use split-Z scratch, with a different sum order.
+    if (ti && c.n_tokens == 1u) {
+        cudaStreamCaptureStatus status;
+        if (cudaStreamIsCapturing(stream, &status) != cudaSuccess || status != cudaStreamCaptureStatusActive) return false;
+    }
     const dim3 grid(w->rows / 16u, c.n_tokens);
     const unsigned units = grid.x * grid.y, sms = ctx->sm_count;
     const unsigned step_pairs = w->cols / 32u;
@@ -806,7 +820,7 @@ bool launch_reduce(const ftq_cuda_ctx *ctx, const ReduceCall &c, cudaStream_t st
         };
         unsigned warps = units <= sms ? 32u : units <= sms * 2u ? 16u : 8u;
         if (const char *w_env = std::getenv("FTQ_MOE_FEW_REDUCE_WARPS")) warps = unsigned(std::atoi(w_env));
-        if (ctx->prop.major >= 9 && env_on("FTQ_MOE_FEW_EARLY_SCALE")) {
+        if ((ti || ctx->prop.major >= 9) && env_on("FTQ_MOE_FEW_EARLY_SCALE")) {
             if (c.n_tokens == 1u && w->cols == 512u && warps == 32u && env_on("FTQ_MOE_FEW_SINGLE"))
                 go(moe_few_reduce_kernel<NC, 32, 1, true, true>, 32u);
             else if (warps >= 32u) go(moe_few_reduce_kernel<NC, 32, 1, true>, 32u);
