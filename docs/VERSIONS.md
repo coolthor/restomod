@@ -2,17 +2,38 @@
 
 **English** | [繁體中文](VERSIONS.zh-TW.md)
 
-The current version is **0.9**. The next big one is 1.0, which will install with three commands. After that:
+The current version is **0.10**. The next big one is 1.0, which will install with three commands. After that:
 
 - **1.1, 1.2 and so on** are faster or add features.
 - **1.1.1** only fixes bugs.
 - **2.0** means you have to download the model again or install in a different way.
 
-Until December 29, 2026 we used our own working numbers, and the older tags on GitHub still have them: `e5` to `e11` are versions 0.3 to 0.9.
-
 ## How to update
 
 Run `git pull` in this repo, rename your old `llama.cpp` folder, and repeat step 1 of the [quick start](../README.md#quick-start) from the second `git clone` on. Then move the `models` files over from the old folder. You don't need to download them again. How each part works and how we measured it is in [RTX20.md](RTX20.md).
+
+## 0.10 (December 29, 2026)
+
+With a draft model, version 0.10 is faster for concurrent users on the GX10 and for a single user on the RTX 2080 Ti.
+
+- **Who should update:** anyone who serves several people from a GX10 or DGX Spark, and anyone who runs a draft model on an RTX 2080 Ti. In our RTX 2080 Ti tests with the quick-start settings, throughput rose about 2% for both one and four users.
+- **Model files:** you can keep using your existing downloads.
+- **On RTX 20 series cards** it takes about 0.5 GiB more VRAM and 6 to 9 seconds longer to load. Start the server with `FTQ_TI_TWO_TABLES=0` to use a single table.
+
+| Tokens per second, with a draft model | 0.9 | 0.10 |
+|---|---:|---:|
+| ASUS GX10, four people combined | 242 | 256 |
+| ASUS GX10, eight people combined | 291 | 348 |
+| RTX 2080 Ti, one person | 137 | 144 |
+
+We averaged two runs per card for the 0.10 figures in this table. The RTX 2080 Ti runs used an earlier 0.10 build. [The workshop log](RTX20.md#more-users-on-the-gx10-one-user-on-the-rtx-2080-ti-december-29-2026) includes results from the final build.
+
+What changed:
+
+- **The GX10 runs the expert layers on its tensor cores** when several people are being served. With eight users and four tokens per user, step time dropped from 58 to 48 ms.
+- **Everyone gets their own number of guesses.** The server used to propose the same number of tokens for every user. Now predictable text gets more guesses and hard text gets fewer.
+- **Three changes for the RTX 2080 Ti.** The engine unpacks expert weights faster, handles three or four tokens in a single pass over the weights, and skips graph rebuilds when timing steps to choose a draft length.
+- **Answers:** on the RTX 2080 Ti the model's scores are identical to 0.9. On the GX10 the new kernels round differently, so the wording of an answer can change.
 
 ## 0.9 (December 29, 2026)
 

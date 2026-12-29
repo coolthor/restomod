@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
+// Added to the Restomod fork by coolthor, 2026.
 
 /*
  * Routed experts for 2 to 64 tokens on the matrix unit (mma m16n8k16, FP16 in, F32 sums). One pass over the

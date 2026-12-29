@@ -701,7 +701,7 @@ On the RTX 5090, the draft model pays off for one to four users. With eight user
 | **Expert tile order.** The last, partly filled tile of an expert stays next to its full ones. | GX10, DGX Spark | `FTQ_MOE_PLAN_LOCAL=0` |
 | **Sparse attention.** The kernel processes tiles that read the same key/value head together, and it is told where each row group's list ends instead of searching the mask for it. | GX10, DGX Spark | `GGML_CUDA_QSA_BY_HEAD=0`, `GGML_CUDA_QSA_LIMITS=0` |
 | **MTP while reading prompts.** Stores only keys, values and the attention index. | all | `LLAMA_MTP_STORE_ONLY=0` |
-| **Queue behind the other model.** Applies to batches of more than 40 tokens. | cards with their own memory | `LLAMA_FAMILY_QUEUE=0` |
+| **Queue behind the other model.** Applies to batches above the small-graph limit, which rose from 40 to 72 tokens in 0.10. | cards with their own memory | `LLAMA_FAMILY_QUEUE=0` |
 | **Users grouped by length.** As described above. | all | `LLAMA_SPLIT_BY_LENGTH=0` |
 | **Draft model for several users.** After each step, it processes all users' new tokens together instead of one user at a time. | all | `LLAMA_DFLASH_MERGE=0` |
 | **Eight users on the GX10.** The 8-bit kernel for small batches takes up to 40 tokens in one pass over the weights instead of 24, and the expert kernels aim for 24 blocks per SM instead of eight. | GX10, DGX Spark | `GGML_CUDA_FEW_COLS=24`, `FTQ_MOE_FEW_JOBS=8` |
@@ -716,6 +716,83 @@ Larger steps on the RTX 5090 now go through different kernels, which add the num
 We also sent 103 test requests with tools, JSON schemas, thinking limits, streaming and cancellations to both versions on all three cards. Every reply used only the tools it was given and kept to its schema and its thinking limit. With MTP 1 on the RTX 2080 Ti, 102 of the 103 answers were identical. On the RTX 5090 it was 86 without speculation, because of the larger merged steps: with the old limits (`GGML_CUDA_STEP_ROWS=16`, `GGML_CUDA_FEW_COLS=24`), 100 of the 103 were identical again. With the draft model, answers can change from run to run even within one version.
 
 With speculation on, a fixed seed does not guarantee the same text twice. The result is drawn from the same distribution, but the number of guesses depends on timing.
+
+## More users on the GX10, one user on the RTX 2080 Ti (December 29, 2026)
+
+Version 0.10 improves draft-model performance for multiple users on the GX10 and for a single user on the RTX 2080 Ti. The existing model and setup commands work with this release.
+
+**Experts on the tensor cores (GX10).** With eight users and four tokens each, the expert layers took about half of a step. A new kernel collects up to eight tokens that need the same expert, unpacks that expert's weights once, and processes those tokens together on the tensor cores. The expert layers went from 29.3 to 18.9 ms, and the whole step from 58.1 to 48.1.
+
+**Everyone gets their own number of guesses.** The engine expects the same number of tokens per user in each step. Earlier versions met that requirement by giving every user the same draft length. Predictable text was held back, and hard text wasted time on guesses that were likely to be wrong. Now the server picks a draft length for each user and pads the shorter drafts with empty tokens. The expert layers skip those, so an empty token costs about a sixth of a real one.
+
+**Two copies of the lookup table (RTX 2080 Ti).** To unpack the expert weights, the GPU does a huge number of small lookups in a table. The table sits in memory that is split into banks, and threads that need the same bank have to take turns. A group of 32 threads needed 3.4 turns per lookup on average. The engine keeps a second, shifted copy of the table and precomputes which copy each thread should read. That brought the average down to about 2.2 turns in our simulation. This takes 480 MiB of VRAM and makes loading 6 to 9 seconds longer. The engine only allocates these tables when it can leave at least 512 MiB free.
+
+**Three or four tokens in one pass (RTX 2080 Ti).** Several kernels used to split three or four tokens into two groups and read the same weights twice. They now have a version for each count that reads them once.
+
+**Better timing for the number of guesses.** The server times its rounds to decide how far ahead to guess. Now and then the text outgrows a compute graph, and building a new one adds about 12 ms to that round. Rarely used draft lengths often triggered a rebuild. That hid the difference in runtime between short and long drafts and pushed the server toward longer guesses. The server now excludes rebuilds from its timing samples.
+
+### Time per step
+
+Milliseconds per step, before and after:
+
+| | Tokens per user | Before | Version 0.10 |
+|---|---:|---:|---:|
+| **GX10**, eight users | 1 | 31.8 | **30.3** |
+| | 2 | 40.9 | **37.7** |
+| | 4 | 58.1 | **48.1** |
+| | 8 | 80.0 | **66.4** |
+| **RTX 2080 Ti**, one user | 1 | 9.6 | 9.6 |
+| | 2 | 11.6 | 11.5 |
+| | 3 | 15.3 | **13.7** |
+| | 4 | 17.3 | **16.1** |
+
+### Tokens per second
+
+Combined output speed of all users, thinking off:
+
+| Setup | Users | Version 0.9 | Version 0.10 |
+|---|---:|---:|---:|
+| **RTX 2080 Ti**, MTP 1 | 1 | 125 | 128 |
+| | 4 | 214 | 219 |
+| **RTX 2080 Ti**, draft model | 1 | 137 | 144 |
+| | 4 | — | 215 |
+| **GX10**, MTP 1 | 1 | 90 | 91 |
+| | 4 | 210 | 213 |
+| **GX10**, draft model | 1 | 131 | 132 |
+| | 4 | 242 | 256 |
+| | 8 | 291 | 348 |
+| With ten tools per user | 8 | 245 | 292 |
+| **RTX 5090**, MTP 1 | 1 | 357 | 368 |
+| | 4 | 763 | 794 |
+| **RTX 5090**, draft model | 1 | 430 | 446 |
+| | 2 | 581 | 596 |
+| | 4 | 770 | 844 |
+
+The RTX 2080 Ti and GX10 results are averages of two runs. The RTX 5090 results are medians of three. We used an earlier 0.10 build for the two RTX 2080 Ti runs. The final 0.10 build ran once on that card and delivered 128.0 and 221.3 tok/s with MTP 1, and 144.7 and 217.2 tok/s with the draft model, for one and four users respectively.
+
+The 0.9 column uses the December 29 results for these prompts, machines and settings.
+
+### What changed
+
+| | Cards | Off switch |
+|---|---|---|
+| **Experts on the tensor cores.** Steps of 2 to 64 tokens. | GX10, DGX Spark | `FTQ_MOE_FEW_MMA=0` |
+| **Own number of guesses.** Only matters with a draft model and at least two users. | all | `LLAMA_SPEC_OWN=0` |
+| **Two copies of the lookup table.** | RTX 20 series | `FTQ_TI_TWO_TABLES=0` |
+| **Three or four tokens in one pass.** | RTX 20 series | `GGML_CUDA_TI_FIXED_Q8=2` |
+| **Rounds that built a graph aren't timed.** | all | none |
+
+### Same answers?
+
+On the RTX 2080 Ti, the logits of 0.9 and the new kernels are identical down to the last bit in all eight combinations of users and tokens we tested.
+
+On the GX10, the new expert kernel rounds its inputs to 16 bits and can change the model's output. At temperature 0, all 12 test answers were worded differently than before. To see how much that matters, we split the same text into steps in six different ways and compared the most likely next token at 384 positions. Across pairs of batch shapes, the old kernels agreed at 371.5 positions on average and the new ones at 369.3. Pairs with one run from each version agreed at 371.1. In this test, changing versions affected agreement about as much as changing the batch shape.
+
+### Release checks
+
+- **RTX 2080 Ti.** The CUDA operator checks passed, as did 12 rounds of the hang test. All 103 request cases produced the same results on the earlier and final 0.10 builds. In a separate stress test with only 17 MiB of VRAM free after startup, the server disconnected on the first request.
+- **GX10.** The CUDA operator checks, 12 rounds of the hang test, and the parallel request check passed. In the final build, against a one-token-at-a-time reference, the new batching tests picked the same top token at 362 to 370 of 384 positions, depending on the batch shape.
+- **RTX 5090.** The CUDA operator checks passed. Both MTP 1 and the draft-model setup passed 12 rounds of the hang test and all 103 request cases without breaking the request rules.
 
 ## Not tested
 

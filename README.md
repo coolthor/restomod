@@ -2,30 +2,42 @@
 
 # Restomod
 
-**English** | [繁體中文](README.zh-TW.md) | Version 0.9, December 29, 2026 ([what's new](docs/VERSIONS.md))
+**English** | [繁體中文](README.zh-TW.md) | Version 0.10, December 29, 2026 ([what's new](docs/VERSIONS.md))
 
 A restomod is an old car that keeps its body and gets a modern engine. This project does that for graphics cards. We started with an RTX 2080 Ti from 2018, its memory modded to 22 GB, and reworked the inference engine until a current 35B model ran well on it, with images, tool calls and a 262,144-token context.
 
 The same code and the same model file are now tuned for an RTX 5090 and an ASUS GX10 too. The GX10 has the same chip as the DGX Spark.
 
-We're [ai-muninn](https://ai-muninn.com), from Taiwan, and we write about running AI on our own machines. Our home server runs this engine on a 2080 Ti.
+We're [ai-muninn](https://ai-muninn.com), and we write about running AI on our own machines. We run Restomod at home on two RTX 2080 Tis and an ASUS GX10.
 
 ## What you get
 
 - **A 35B model on one graphics card.** The model file is 13.4 GB, 39% smaller than an ordinary 4-bit one, and it stays just as close to the original model.
-- **Room for several people.** With four at once, an RTX 2080 Ti writes 214 tokens per second in total and an RTX 5090 writes 763. A short question doesn't have to wait until someone else's long document has been read.
-- **Long context that fits.** The full 262,144 tokens plus the image encoder take less than 20 GiB of VRAM. A 2080 Ti reads a 130,000-token text in 50 seconds, and a 5090 does it in 7.
+- **Room for several people.** With four users at once, an RTX 2080 Ti generates 219 tokens per second in total and an RTX 5090 generates 794. A short question doesn't have to wait until someone else's long document has been read.
+- **Long context that fits.** The full 262,144 tokens plus the image encoder take less than 20 GiB of VRAM. An RTX 2080 Ti reads a 130,000-token document in about 50 seconds, and an RTX 5090 takes about 6 seconds.
 - **Images, tool calls and an OpenAI-compatible API.** You can point an existing chat app or agent at it.
 - **Fewer refusals.** The model we made for it is uncensored, and one setting turns that off.
 
-We also compared it with [Strata](https://github.com/Niko1221/Strata), another engine that runs on this card. On the same 2080 Ti, the two are close for one person. With four people at once, Restomod is 38% faster.
+### Compared with other engines
 
-| RTX 2080 Ti, tokens per second | Restomod 0.9 | Strata 0.2.44 |
+**On an RTX 2080 Ti, against [Strata](https://github.com/Niko1221/Strata).** With the [optional draft model](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF#optional-a-draft-model), Restomod is about 6% faster for one user. For four concurrent users, it is about 40% faster with either Restomod setup.
+
+| RTX 2080 Ti, tokens per second | Restomod 0.10 | Restomod 0.10 with draft model | Strata 0.2.44 |
+|---|---:|---:|---:|
+| One person | 128 | **144** | 136 |
+| Four people at once, combined | **219** | 215 | 156 |
+
+*Measured on December 29, 2026 with the same prompts, the same 262,144 tokens of context and the same 200 W power limit. We averaged two runs of an earlier 0.10 build for Restomod and used one run for Strata. Strata used a larger 4-bit file of a related model and a draft model of its own, with settings tuned for this card.*
+
+**On an ASUS GX10, against [vLLM](https://github.com/vllm-project/vllm).** On December 29 we switched one of our two GX10s from vLLM to Restomod for text generation.
+
+| ASUS GX10, tokens per second | Restomod 0.10 with draft model | vLLM |
 |---|---:|---:|
-| One person | 126 | 136 |
-| Four people at once, combined | **215** | 156 |
+| One person | **132** | 119 |
+| Four people at once, combined | **256** | 230 |
+| Eight people at once, combined | **348** | 332 |
 
-*Measured on December 29, 2026 with the same prompts, the same 262,144 tokens of context and the same 200 W power limit. Strata ran a larger 4-bit file of a related model, with settings tuned for this card.*
+*We ran the same prompts on two GX10s. Both engines used a draft model and could propose up to seven tokens at a time. Restomod was measured on December 29, 2026 (average of two runs), vLLM on December 28 (one run). The model files are not the same: Restomod ran Needletail (13.4 GB), and vLLM ran Qwen4-35B-A3B in NVIDIA's 4-bit format, NVFP4, from the image `myllmbox/qwen4-35b-a3b-vllm:v1` (vLLM commit `f247de7`). With ten tools available to each of eight users, vLLM was slightly faster at 295 tok/s versus Restomod's 292 tok/s.*
 
 ## Quick start
 
@@ -66,30 +78,28 @@ build/bin/llama-server -m models/Needletail-35B-A3B-FTQ.gguf \
   --spec-type draft-mtp --spec-draft-n-max 1 -bs --jinja --port 8080
 ```
 
-Open <http://127.0.0.1:8080>, or point any OpenAI-compatible client at `http://127.0.0.1:8080/v1`. Four requests can run at once and share the 262,144 tokens.
+Open the server's web UI on port 8080, or configure an OpenAI-compatible client to use its `/v1` endpoint. Four requests can run at once and share the 262,144 tokens.
 
-`--ple` loads the model's n-gram table, a lookup table that stays in system memory. The two `--spec` flags let the model guess one token ahead with a small layer of its own (MTP). That makes it faster, and the answers scored the same in our tests. With one person on an RTX 5090, or one to four on a GX10, a [small draft model](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF#optional-a-draft-model) is faster still.
+`--ple` loads the model's n-gram table, a lookup table that stays in system memory. The two `--spec` flags let the model guess one token ahead with a small layer of its own (MTP). That makes it faster, and the answers scored the same in our tests. With one person on an RTX 2080 Ti or RTX 5090, or up to eight on a GX10, a [small draft model](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF#optional-a-draft-model) is faster still.
 
 ## Results
 
 These are for Needletail, our own 35B model in a 13.4 GB file. More about it [below](#the-model-needletail).
 
-![Tokens per second. RTX 2080 Ti: writing for one person 125, for four people combined 214, reading a long text 2,600. ASUS GX10: 90, 210, 5,200. RTX 5090: 357, 763, 19,800.](docs/assets/restomod/speed-en.png)
-
 | Needletail, 262,144 tokens of context | RTX 2080 Ti 22 GB (2018) | ASUS GX10 | RTX 5090 |
 |---|---:|---:|---:|
-| One person | 125 tok/s | 90 tok/s | 357 tok/s |
-| Four people at once, combined | 214 tok/s | 210 tok/s | 763 tok/s |
-| Reading a 130,000-token text (prefill) | 50 s (2,600 tok/s) | 25 s (5,200 tok/s) | 7 s (19,800 tok/s) |
-| VRAM, image encoder included | 19.2 GiB | 19.4 GiB | 19.6 GiB |
+| One person | 128 tok/s | 91 tok/s | 368 tok/s |
+| Four people at once, combined | 219 tok/s | 213 tok/s | 794 tok/s |
+| Reading a 130,000-token text (prefill) | 50 s (2,600 tok/s) | 25 s (5,200 tok/s) | 6 s (21,200 tok/s) |
+| VRAM, image encoder included | 19.7 GiB | 19.3 GiB | 19.6 GiB |
 
-*Measured on December 29, 2026 with version 0.9, using the command in [Quick start](#quick-start) with thinking off. Speeds are averages over 12 prompts in English, Chinese and code. The RTX 5090 figures are the median of three runs; the others are the average of two. The reading times are for a single document. The 2080 Ti had a 200 W power limit (the reference spec is 250 W).*
+*Measured on December 29, 2026 with version 0.10, using the [Quick start](#quick-start) settings with thinking off. The RTX 2080 Ti and GX10 benchmarks used an F16 image encoder. The RTX 5090 used the BF16 encoder from the quick start. Each generation run used 12 prompts covering prose, code, translation and structured output. Generation speeds are two-run averages on the RTX 2080 Ti and GX10, and three-run medians on the RTX 5090. The RTX 2080 Ti runs used a build made before the final review fixes. Each reading test used the same 130,059-token document. We ran the reading test once on the RTX 2080 Ti, averaged two follow-up runs on the GX10, and took the median of three runs on the RTX 5090. The 2080 Ti had a 200 W power limit (the reference spec is 250 W).*
 
 ## The model: Needletail
 
 [![Needletail, an uncensored 35B model in a 13.4 GB file](docs/assets/restomod/needletail.jpg)](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF)
 
-[Needletail](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF) is the model we made for this engine, released on December 28, 2026. It's a small, uncensored version of Swift Qwen4-35B-A3B with stronger knowledge of Taiwan. The name comes from a swift that lives there. The file is 39% smaller than an ordinary 4-bit one and stays just as close to the original model.
+[Needletail](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF) is the model we made for this engine, released on December 28, 2026. It's a small, uncensored version of Swift Qwen4-35B-A3B with stronger knowledge of Taiwan. The file is 39% smaller than an ordinary 4-bit one and stays just as close to the original model.
 
 ![574 hard questions: Needletail 457 right, the 5-bit file 458. 1,020 numbers copied from long texts: Needletail 905 right, the 5-bit file 859.](docs/assets/restomod/scores-en.png)
 
@@ -121,7 +131,7 @@ The uncensoring is built in. We asked 24 sensitive questions that models tend to
 - **Dense layers in 8-bit.** Every token passes through all of them, and llama.cpp's own 8-bit kernels run them faster. The values come from the author's file, so this makes them faster, not more accurate. The expert layers, which are most of the file, keep the author's compression. We did this for the 2080 Ti, and it helps the 5090 as well: in our test with the first file, one request wrote at 219 tokens per second, compared with 139 for the original file at its best setting.
 - **Speculative decoding with less overhead.** The engine keeps one compute graph per batch shape, checks 2 to 8 tokens at a time on the tensor cores, and leaves repetition penalties on the GPU.
 - **Load balancer support.** It accepts the thinking controls and returns the error codes that balancers written for vLLM expect.
-- **Several users at once.** Expert kernels for small batches, sampling that runs once per step for everyone, and fewer rebuilt graphs. On the RTX 5090, 16 users together went from 851 to 1,246 tokens per second.
+- **Several users at once.** For small batches, the engine uses specialized expert kernels, runs sampling once per step across all users, chooses a draft length for each user, and rebuilds graphs less often. On the RTX 5090, 16 users together went from 851 to 1,246 tokens per second.
 - **The refusal switch**, described in the [next section](#fewer-refusals).
 
 See **[docs/RTX20.md](docs/RTX20.md)** for how each part works, how we measured it, and what went wrong along the way. There is also a [blog post about the speed work](https://ai-muninn.com/en/blog/ftq-qwen4-35b-single-user-2080ti).
