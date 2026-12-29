@@ -1,12 +1,12 @@
 ![Restomod：老顯卡，新引擎](docs/assets/restomod/banner.jpg)
 
-# Restomod 2080 Ti
+# Restomod
 
 [English](README.md) | **繁體中文**
 
-Restomod 是改裝車的一種玩法：老車的外殼留著，裡面換上現代的引擎。我們拿一張顯卡來做同樣的事，就是 2018 年的 RTX 2080 Ti，記憶體改成 22 GB。卡還是那張卡，我們只重寫跑模型的引擎，讓現在的 35B 模型在上面跑得順，看圖、呼叫工具、262,144 個 token 的長度都有。
+Restomod 是改裝車的一種玩法：老車的外殼留著，裡面換上現代的引擎。我們拿顯卡來做同樣的事。一開始是一張 2018 年的 RTX 2080 Ti，記憶體改成 22 GB。卡還是那張卡，我們只重寫跑模型的引擎，讓現在的 35B 模型在上面跑得順，看圖、呼叫工具、262,144 個 token 的長度都有。
 
-同一份程式、同一個模型檔，也能在 RTX 5090 和華碩 GX10（跟 DGX Spark 同一顆晶片）上跑。
+現在同一份程式、同一個模型檔，也替 RTX 5090 和華碩 GX10（跟 DGX Spark 同一顆晶片）調過。
 
 我們是 [ai-muninn](https://ai-muninn.com/zh-TW)，在台灣，平常寫的是怎麼在自己的機器上跑 AI。家裡的伺服器就是一張 2080 Ti 配這個引擎。
 
@@ -41,15 +41,15 @@ Restomod 是改裝車的一種玩法：老車的外殼留著，裡面換上現�
 
 ```bash
 # 1. 編譯引擎
-git clone https://github.com/coolthor/restomod-2080ti
+git clone https://github.com/coolthor/restomod
 git clone --branch ftq --single-branch https://github.com/lifeiteng/llama.cpp
 cd llama.cpp
 git checkout 4e8364014
-git apply ../restomod-2080ti/tools/rtx20/llama.cpp-4e8364014.patch
+git apply ../restomod/tools/rtx20/llama.cpp-4e8364014.patch
 
 # CMAKE_CUDA_ARCHITECTURES:RTX 20 系列填 75,RTX 50 系列填 120,DGX Spark 和 GX10 填 121
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 \
-  -DGGML_FTQ=ON -DGGML_FTQ_DIR="$PWD/../restomod-2080ti"
+  -DGGML_FTQ=ON -DGGML_FTQ_DIR="$PWD/../restomod"
 cmake --build build --target llama-server -j 8
 
 # 2. 下載模型(13.4 GB)、字典檔(n-gram 表,11.5 GB,放在系統記憶體)和看圖用的檔(0.9 GB)

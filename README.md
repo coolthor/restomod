@@ -1,12 +1,12 @@
 ![Restomod: a new engine for an old graphics card](docs/assets/restomod/banner.jpg)
 
-# Restomod 2080 Ti
+# Restomod
 
 **English** | [繁體中文](README.zh-TW.md)
 
-A restomod is an old car that keeps its body and gets a modern engine. This project does that for one graphics card: the RTX 2080 Ti from 2018, with its memory modded to 22 GB. We leave the card alone and rework the inference engine until a current 35B model runs well on it, with images, tool calls and a 262,144-token context.
+A restomod is an old car that keeps its body and gets a modern engine. This project does that for graphics cards. We started with an RTX 2080 Ti from 2018, its memory modded to 22 GB, and reworked the inference engine until a current 35B model ran well on it, with images, tool calls and a 262,144-token context.
 
-The same code and the same model file also run on an RTX 5090 and an ASUS GX10, which has the same chip as the DGX Spark.
+The same code and the same model file are now tuned for an RTX 5090 and an ASUS GX10 too. The GX10 has the same chip as the DGX Spark.
 
 We're [ai-muninn](https://ai-muninn.com), from Taiwan, and we write about running AI on our own machines. Our own server at home answers with this engine on a 2080 Ti.
 
@@ -51,15 +51,15 @@ You need Linux or WSL2, an NVIDIA card with about 20 GiB of free VRAM, about 12 
 **1. Build the engine**
 
 ```bash
-git clone https://github.com/coolthor/restomod-2080ti
+git clone https://github.com/coolthor/restomod
 git clone --branch ftq --single-branch https://github.com/lifeiteng/llama.cpp
 cd llama.cpp
 git checkout 4e8364014
-git apply ../restomod-2080ti/tools/rtx20/llama.cpp-4e8364014.patch
+git apply ../restomod/tools/rtx20/llama.cpp-4e8364014.patch
 
 # CMAKE_CUDA_ARCHITECTURES: 75 for RTX 20 series, 120 for RTX 50 series, 121 for DGX Spark and GX10
 cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 \
-  -DGGML_FTQ=ON -DGGML_FTQ_DIR="$PWD/../restomod-2080ti"
+  -DGGML_FTQ=ON -DGGML_FTQ_DIR="$PWD/../restomod"
 cmake --build build --target llama-server -j 8
 ```
 
