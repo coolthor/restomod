@@ -1940,8 +1940,9 @@ ftq_status cuda_moe_gemm_f32_device(
     /* Few tokens of different sequences: one kernel without planning steps; it declines what it was not written for */
     if ((moe_flags & FTQ_MOE_FEW_TOKENS) != 0u && (prec_flags & FTQ_PREC_ALLOW_FP16) != 0u && !overlap && !skip_missing &&
         !keep_rot_out && !d_expert_to_slot) {
+        CudaScratchArena few_arena(ctx, nullptr, stream);
         const ftq_few::MatCall few{tbl, n_tokens, top_k, n_x_slots, d_ids, ids_slot_s, ids_tok_s,
-                                   d_x, x_slot_s, x_tok_s, d_y, y_slot_s, y_tok_s};
+                                   d_x, x_slot_s, x_tok_s, d_y, y_slot_s, y_tok_s, arena ? arena : &few_arena};
         ftq_status few_st = FTQ_OK;
         if (ftq_few::launch_mat(ctx, few, stream, &few_st)) return few_st;
     }

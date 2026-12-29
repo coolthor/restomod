@@ -2367,11 +2367,12 @@ ftq_status cuda_moe_gemm_f32_device_with_epilogue(
     const bool all_h2_safe = tbl->all_fp16_mma_safe && (is_packed || !tbl_gate || tbl_gate->all_fp16_mma_safe);
 
     /* Few tokens, separate gate and up: one kernel for both; it declines what it was not written for */
-    if (allow_h2_fast && n_tokens <= ftq_few::GLU_MAX_TOKENS && epilogue->glu_op != FTQ_GLU_NONE && !is_packed && !any_rot &&
+    if (allow_h2_fast && n_tokens <= ftq_few::MMA_MAX_TOKENS && epilogue->glu_op != FTQ_GLU_NONE && !is_packed && !any_rot &&
         all_h2_safe && !overlap && n_x_slots == 1u && !d_expert_to_slot && !skip_missing && rb.kind == FTQ_BIAS_NONE &&
         rgb.kind == FTQ_BIAS_NONE) {
+        CudaScratchArena few_arena(ctx, nullptr, stream);
         const ftq_few::GluCall few{tbl_gate, tbl, n_tokens, top_k, epilogue->glu_op, glu_alpha, glu_limit,
-                                   d_ids, ids_slot_s, ids_tok_s, d_x, x_tok_s, d_y, y_slot_s, y_tok_s};
+                                   d_ids, ids_slot_s, ids_tok_s, d_x, x_tok_s, d_y, y_slot_s, y_tok_s, arena ? arena : &few_arena};
         ftq_status few_st = FTQ_OK;
         if (ftq_few::launch_glu(ctx, few, stream, &few_st)) return few_st;
     }

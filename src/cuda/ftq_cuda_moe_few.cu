@@ -48,9 +48,18 @@ struct Bank {
     const float *scales;
     ptrdiff_t scales_stride;
     size_t row_pitch;
+    const uint32_t *sides; /* see TWO below, may be null */
 };
 
 constexpr unsigned LUT_N = 1024u, LUT_SHIFT = 21u, LUT_MASK = LUT_N - 1u;
+/*
+ * TWO: two copies of the lookup table in shared memory, the second one SIDE banks further. Shared memory has 32 banks and a bank serves one
+ * address at a time, so with one table a lookup of 32 lanes takes 3.4 passes on average. The addresses follow from the weights alone:
+ * when a table is made, build_sides chooses for every lane which copy it reads, and the lookups take about 2.3 passes.
+ * One bit serves four lookups. A word holds the bits of one lane for 16 steps of 32 columns: word (id, tile row, c % words, lane),
+ * bits 2 * (c / words), c = the step of 32 columns, words = cols / 512.
+ */
+constexpr unsigned SIDE = 4u, SIDE_STEPS = 16u, SIDE_COLS = SIDE_STEPS * 32u;
 constexpr unsigned NO_PAIR = 0xffffu;
 
 /* The pairs that use the same expert: bit i of word g is pair 32 * g + i. */
@@ -111,9 +120,9 @@ static __device__ __forceinline__ Pair load_words(const uint32_t *tile, const Ro
     return w;
 }
 
-/* The eight table entries (two weights each, signs applied) of this lane's row. */
+/* The eight trellis states of this lane's row, hashed. Bits 21 to 30 are the table index, 15 and 31 the signs. `plus` is added to entry i / 4. */
 template<int NC>
-static __device__ __forceinline__ void decode(Pair w, const Row<NC> &row, unsigned lane, const uint32_t *lut, uint32_t (&v)[8]) {
+static __device__ __forceinline__ void hashes(Pair w, const Row<NC> &row, unsigned lane, uint32_t plus0, uint32_t plus1, uint32_t (&h)[8]) {
     const uint32_t o = __shfl_sync(0xffffffffu, w.a, (lane & 16u) | row.other);
     uint32_t hi, lo;
     row.window(w.a, w.b, o, hi, lo);
@@ -123,10 +132,30 @@ static __device__ __forceinline__ void decode(Pair w, const Row<NC> &row, unsign
         Row<NC>::template state<4>(hi, lo), Row<NC>::template state<5>(hi, lo),
         Row<NC>::template state<6>(hi, lo), Row<NC>::template state<7>(hi, lo)};
     #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        const uint32_t h = s[i] * 0x61C88647u;
-        v[i] = lut[(h >> LUT_SHIFT) & LUT_MASK] ^ (h & 0x80008000u);
-    }
+    for (int i = 0; i < 8; ++i) h[i] = s[i] * 0x61C88647u + (i < 4 ? plus0 : plus1);
+}
+
+/* The eight table entries (two weights each, signs applied) of this lane's row. */
+template<int NC>
+static __device__ __forceinline__ void decode(Pair w, const Row<NC> &row, unsigned lane, const uint32_t *lut, uint32_t (&v)[8]) {
+    uint32_t h[8];
+    hashes<NC>(w, row, lane, 0u, 0u, h);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i) v[i] = lut[(h[i] >> LUT_SHIFT) & LUT_MASK] ^ (h[i] & 0x80008000u);
+}
+
+/*
+ * The same entries from two copies of the table: bit 0 of `side` chooses for entries 0 to 3, bit 1 for 4 to 7. Adding SIDE to the index
+ * is part of the hash. Where the index wraps, the carry flips the sign in bit 31; copy_lut_two has flipped these four entries as well.
+ */
+template<int NC>
+static __device__ __forceinline__ void decode_two(Pair w, const Row<NC> &row, unsigned lane, const uint32_t *lut, uint32_t side, uint32_t (&v)[8]) {
+    const uint32_t s0 = side & 1u, s1 = (side >> 1) & 1u;
+    uint32_t h[8];
+    hashes<NC>(w, row, lane, s0 * (SIDE << LUT_SHIFT), s1 * (SIDE << LUT_SHIFT), h);
+    #pragma unroll
+    for (int i = 0; i < 8; ++i)
+        v[i] = lut[((h[i] >> LUT_SHIFT) & LUT_MASK) ^ ((i < 4 ? s0 : s1) * LUT_N)] ^ (h[i] & 0x80008000u);
 }
 
 struct X16 { float4 v[4]; };
@@ -153,6 +182,20 @@ static __device__ __forceinline__ void copy_lut(uint4 *dst, const uint32_t *src,
     const uint4 *s = reinterpret_cast<const uint4 *>(src);
     for (unsigned i = threadIdx.x; i < LUT_N / 4u; i += threads) dst[i] = s[i];
 }
+static __device__ __forceinline__ void copy_lut_two(uint4 *dst, const uint32_t *src, unsigned threads) {
+    const uint4 *s = reinterpret_cast<const uint4 *>(src);
+    for (unsigned i = threadIdx.x; i < LUT_N / 4u; i += threads) {
+        uint4 q = s[i];
+        dst[i] = q;
+        const uint32_t flip = i + SIDE / 4u >= LUT_N / 4u ? 0x80000000u : 0u;
+        q.x ^= flip; q.y ^= flip; q.z ^= flip; q.w ^= flip;
+        dst[LUT_N / 4u + ((i + SIDE / 4u) & (LUT_N / 4u - 1u))] = q;
+    }
+}
+/* The choices of this lane, see SIDE. The first step's bits are the lowest; a step moves on by 2 * warps / words bits. */
+static __device__ __forceinline__ uint32_t load_sides(const Bank &b, int32_t id, uint32_t tile_rows, uint32_t words, unsigned tr, unsigned warp, unsigned lane) {
+    return b.sides[((size_t(id) * tile_rows + tr) * words + warp % words) * 32u + lane] >> (2u * (warp / words));
+}
 
 static __device__ __forceinline__ float glu(uint32_t op, float g, float u, float alpha, float limit) {
     if (op == FTQ_GLU_SWIGLU_CLAMP) {
@@ -167,18 +210,19 @@ static __device__ __forceinline__ float glu(uint32_t op, float g, float u, float
  * W warps share the columns; every warp step covers 32 columns. M tokens are served per pass over the weights.
  * G * 32 is the largest number of pairs.
  */
-template<int NC, int W, int M, int MIN_BLOCKS, int G = 2, bool FIXED = false>
+template<int NC, int W, int M, int MIN_BLOCKS, int G = 2, bool FIXED = false, bool TWO = false>
 __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_kernel(
     Bank bg, Bank bu, const uint32_t *lut_src, uint32_t n_experts, uint32_t n_pairs, uint32_t top_k, uint32_t steps,
     bool share, const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s, const float *d_x, ptrdiff_t x_tok_s,
     uint32_t glu_op, float glu_alpha, float glu_limit, float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s) {
-    __shared__ uint4 lut_vec[LUT_N / 4u];
+    __shared__ uint4 lut_vec[(TWO ? 2u : 1u) * LUT_N / 4u];
     __shared__ float part[W][M][2][16];
     const unsigned tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u, r = lane & 15u, half = lane >> 4;
     const unsigned tr = blockIdx.x, me = blockIdx.y;
     const uint32_t *lut = reinterpret_cast<const uint32_t *>(lut_vec);
 
-    copy_lut(lut_vec, lut_src, unsigned(W) * 32u);
+    if constexpr (TWO) copy_lut_two(lut_vec, lut_src, unsigned(W) * 32u);
+    else copy_lut(lut_vec, lut_src, unsigned(W) * 32u);
     wait_for_previous_kernel();
     allow_next_kernel();
 
@@ -215,6 +259,15 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_kernel(
 
     const float sg_row = SINGLE && valid ? bg.scales[ptrdiff_t(id) * bg.scales_stride + ptrdiff_t(row)] : 0.0f;
     const float su_row = SINGLE && valid ? bu.scales[ptrdiff_t(id) * bu.scales_stride + ptrdiff_t(row)] : 0.0f;
+    uint32_t side_g = 0u, side_u = 0u;
+    const uint32_t side_words = FIXED ? 64u / SIDE_STEPS : steps * unsigned(W) / SIDE_STEPS;
+    if constexpr (TWO) {
+        if (valid) {
+            side_g = load_sides(bg, id, gridDim.x, side_words, tr, warp, lane);
+            side_u = load_sides(bu, id, gridDim.x, side_words, tr, warp, lane);
+        }
+    }
+    const unsigned side_step = TWO ? 2u * unsigned(W) / side_words : 0u;
     while (SINGLE || mine.any()) {
         unsigned p[M]; /* the next M pairs */
         #pragma unroll
@@ -238,8 +291,13 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_kernel(
                 }
                 X16 x0 = load_x(x[0] + size_t(k) * (unsigned(W) * 32u));
                 uint32_t vg[8], vu[8];
-                decode<NC>(wg, bits, lane, lut, vg);
-                decode<NC>(wu, bits, lane, lut, vu);
+                if constexpr (TWO) {
+                    decode_two<NC>(wg, bits, lane, lut, side_g >> (k * side_step), vg);
+                    decode_two<NC>(wu, bits, lane, lut, side_u >> (k * side_step), vu);
+                } else {
+                    decode<NC>(wg, bits, lane, lut, vg);
+                    decode<NC>(wu, bits, lane, lut, vu);
+                }
                 cg[0] += dot(vg, x0);
                 cu[0] += dot(vu, x0);
                 #pragma unroll
@@ -410,12 +468,12 @@ struct Jobs128 {
 };
 
 /* Block (tile row, share of the jobs): gate and up as in moe_few_glu_kernel, the same additions in the same order. */
-template<int NC, int W, int M, int MIN_BLOCKS, int G, bool FAST = false>
+template<int NC, int W, int M, int MIN_BLOCKS, int G, bool FAST = false, bool TWO = false>
 __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_jobs_kernel(
     Bank bg, Bank bu, const uint32_t *lut_src, uint32_t n_experts, uint32_t n_pairs, uint32_t top_k, uint32_t steps,
     const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s, const float *d_x, ptrdiff_t x_tok_s,
     uint32_t glu_op, float glu_alpha, float glu_limit, float *d_y, ptrdiff_t y_slot_s, ptrdiff_t y_tok_s) {
-    __shared__ uint4 lut_vec[LUT_N / 4u];
+    __shared__ uint4 lut_vec[(TWO ? 2u : 1u) * LUT_N / 4u];
     __shared__ int4 s_ids[G * 8];
     __shared__ uint32_t s_lead[G];
     __shared__ float part[W][M][2][16];
@@ -425,7 +483,8 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_jobs_kernel(
     const uint32_t *lut = reinterpret_cast<const uint32_t *>(lut_vec);
     const Shares shares{reinterpret_cast<int32_t *>(s_ids), s_lead};
 
-    copy_lut(lut_vec, lut_src, unsigned(W) * 32u);
+    if constexpr (TWO) copy_lut_two(lut_vec, lut_src, unsigned(W) * 32u);
+    else copy_lut(lut_vec, lut_src, unsigned(W) * 32u);
     wait_for_previous_kernel();
     allow_next_kernel();
     __shared__ Jobs128 jobs;
@@ -455,9 +514,19 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_jobs_kernel(
     bool valid = uint32_t(job.id) < n_experts;
     const uint32_t *pg = nullptr, *pu = nullptr;
     Pair ng{0u, 0u}, nu{0u, 0u};
+    const uint32_t side_words = steps * unsigned(W) / SIDE_STEPS;
+    const unsigned side_step = TWO ? 2u * unsigned(W) / side_words : 0u;
+    uint32_t next_side_g = 0u, next_side_u = 0u;
+    auto sides = [&](int32_t id) {
+        if constexpr (TWO) {
+            next_side_g = load_sides(bg, id, gridDim.x, side_words, tr, warp, lane);
+            next_side_u = load_sides(bu, id, gridDim.x, side_words, tr, warp, lane);
+        }
+    };
     if (valid) {
         pg = words(bg, job.id);
         pu = words(bu, job.id);
+        sides(job.id);
         ng = load_words<NC>(pg, bits);
         nu = load_words<NC>(pu, bits);
     }
@@ -474,6 +543,7 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_jobs_kernel(
             cg[j] = cu[j] = 0.0f;
             x[j] = d_x + ptrdiff_t(job.p[j] / top_k) * x_tok_s + (warp * 2u + half) * 16u;
         }
+        const uint32_t side_g = next_side_g, side_u = next_side_u;
         for (unsigned k = 0; k < steps; ++k) {
             const Pair wg = ng, wu = nu;
             const bool last = k + 1u == steps;
@@ -481,6 +551,7 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_jobs_kernel(
                 if (next_valid) {
                     pg = words(bg, next.id);
                     pu = words(bu, next.id);
+                    sides(next.id);
                 }
             } else {
                 pg += unsigned(W) * 2u * TW;
@@ -493,8 +564,13 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_glu_jobs_kernel(
             if (!valid) continue;
             X16 xs = load_x(x[0] + size_t(k) * (unsigned(W) * 32u));
             uint32_t vg[8], vu[8];
-            decode<NC>(wg, bits, lane, lut, vg);
-            decode<NC>(wu, bits, lane, lut, vu);
+            if constexpr (TWO) {
+                decode_two<NC>(wg, bits, lane, lut, side_g >> (k * side_step), vg);
+                decode_two<NC>(wu, bits, lane, lut, side_u >> (k * side_step), vu);
+            } else {
+                decode<NC>(wg, bits, lane, lut, vg);
+                decode<NC>(wu, bits, lane, lut, vu);
+            }
             cg[0] += dot(vg, xs);
             cu[0] += dot(vu, xs);
             #pragma unroll
@@ -632,13 +708,13 @@ __global__ void __launch_bounds__(R * 32, MIN_BLOCKS) moe_few_mat_jobs_kernel(
  * Block (tile row, token): 16 output rows of sum over the token's experts of probability * (down * x), plus residual.
  * The warps are dealt to the experts in turn, as in moe_gemv_h2_weighted_reduce_kernel; W is a multiple of top_k.
  */
-template<int NC, int W, int MIN_BLOCKS, bool EARLY = false, bool SINGLE = false>
+template<int NC, int W, int MIN_BLOCKS, bool EARLY = false, bool SINGLE = false, bool TWO = false>
 __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_reduce_kernel(
     Bank bank, const uint32_t *lut_src, uint32_t n_experts, uint32_t top_k, uint32_t n_x_slots, uint32_t steps,
     const int32_t *d_ids, ptrdiff_t ids_slot_s, ptrdiff_t ids_tok_s,
     const float *d_x, ptrdiff_t x_slot_s, ptrdiff_t x_tok_s, const float *d_probs, ptrdiff_t probs_slot_s, ptrdiff_t probs_tok_s,
     const float *d_residual, ptrdiff_t res_row_s, float *d_y, ptrdiff_t y_row_s) {
-    __shared__ uint4 lut_vec[LUT_N / 4u];
+    __shared__ uint4 lut_vec[(TWO ? 2u : 1u) * LUT_N / 4u];
     __shared__ float part[W][16];
     __shared__ float slot_scale[EARLY ? 8 : 1][16];
     __shared__ int32_t slot_id[W];
@@ -650,7 +726,8 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_reduce_kernel(
     const unsigned s = warp % top_k, ks = warp / top_k, n_ks = unsigned(W) / top_k;
     const uint32_t *lut = reinterpret_cast<const uint32_t *>(lut_vec);
 
-    copy_lut(lut_vec, lut_src, unsigned(W) * 32u);
+    if constexpr (TWO) copy_lut_two(lut_vec, lut_src, unsigned(W) * 32u);
+    else copy_lut(lut_vec, lut_src, unsigned(W) * 32u);
     wait_for_previous_kernel();
     allow_next_kernel();
 
@@ -677,13 +754,18 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_reduce_kernel(
             bank.payload + ptrdiff_t(id) * bank.payload_stride + size_t(tr) * bank.row_pitch) + (ks * 2u + half) * TW;
         const float *x = d_x + ptrdiff_t(t) * x_tok_s + ptrdiff_t(s % n_x_slots) * x_slot_s + (ks * 2u + half) * 16u;
         Pair next = load_words<NC>(pw, bits);
+        uint32_t side = 0u;
+        const uint32_t side_words = steps * n_ks / SIDE_STEPS;
+        if constexpr (TWO) side = load_sides(bank, id, gridDim.x, side_words, tr, ks, lane);
+        const unsigned side_step = TWO ? 2u * n_ks / side_words : 0u;
         for (unsigned k = 0; k < steps; ++k) {
             const Pair w = next;
             pw += n_ks * 2u * TW;
             if (k + 1u < steps) next = load_words<NC>(pw, bits);
             const X16 xs = load_x(x + size_t(k) * (n_ks * 32u));
             uint32_t v[8];
-            decode<NC>(w, bits, lane, lut, v);
+            if constexpr (TWO) decode_two<NC>(w, bits, lane, lut, side >> (k * side_step), v);
+            else decode<NC>(w, bits, lane, lut, v);
             c += dot(v, xs);
         }
         c += __shfl_xor_sync(0xffffffffu, c, 16);
@@ -705,6 +787,91 @@ __global__ void __launch_bounds__(W * 32, MIN_BLOCKS) moe_few_reduce_kernel(
         const double residual = d_residual ? f32_to_f64_ieee(d_residual[ptrdiff_t(t) * res_row_s + ptrdiff_t(row)]) : 0.0;
         d_y[ptrdiff_t(t) * y_row_s + ptrdiff_t(row)] = f64_to_f32_ieee(sum + residual);
     }
+}
+
+/* How many lanes read each of the 32 banks, 4 bits each. A wrong count (more than 15) can only cost time. */
+struct BankCounts {
+    uint64_t lo, hi;
+    __device__ __forceinline__ unsigned get(unsigned bank) const { return unsigned((bank & 16u ? hi : lo) >> ((bank & 15u) * 4u)) & 15u; }
+    __device__ __forceinline__ void add(unsigned bank, int64_t n) {
+        const uint64_t d = uint64_t(n) << ((bank & 15u) * 4u);
+        if (bank & 16u) hi += d; else lo += d;
+    }
+    __device__ __forceinline__ unsigned most() const {
+        unsigned m = 0u;
+        #pragma unroll 4
+        for (unsigned k = 0u; k < 32u; ++k) { const unsigned n = get(k); m = n > m ? n : m; }
+        return m;
+    }
+};
+
+/*
+ * Fills Bank::sides. Block (tile row, word, matrix), one warp. For each step of 32 columns and each half of its eight lookups, the 32 lanes
+ * search from 32 different starts for the choice with the fewest passes. A lane moves to the other copy when that lowers the sum of 8^n over
+ * the banks, n = lanes in the bank. The search is deterministic, and a poor choice costs time, never a wrong weight.
+ */
+template<int NC>
+__global__ void __launch_bounds__(32) few_sides_kernel(Bank b, uint32_t words, uint32_t *out) {
+    __shared__ uint32_t homes[2][32]; /* the banks of four lookups in the first copy, a byte each */
+    const unsigned lane = threadIdx.x, r = lane & 15u, half = lane >> 4;
+    const unsigned tr = blockIdx.x, word = blockIdx.y, id = blockIdx.z;
+    const Row<NC> bits(r);
+    constexpr unsigned TW = Row<NC>::tile_words;
+    const uint32_t *p = reinterpret_cast<const uint32_t *>(b.payload + ptrdiff_t(id) * b.payload_stride + size_t(tr) * b.row_pitch);
+    const uint32_t start = lane == 0u ? 0u : (lane * 0x9E3779B9u) ^ ((lane * 0x85EBCA6Bu) >> 13);
+    uint32_t mine = 0u;
+    for (unsigned f = 0u; f < SIDE_STEPS; ++f) {
+        const unsigned c = f * words + word;
+        uint32_t h[8];
+        hashes<NC>(load_words<NC>(p + (c * 2u + half) * TW, bits), bits, lane, 0u, 0u, h);
+        for (int g = 0; g < 2; ++g) {
+            uint32_t q = 0u;
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) q |= ((h[4 * g + i] >> LUT_SHIFT) & 31u) << (8 * i);
+            homes[g][lane] = q;
+        }
+        __syncthreads();
+        for (int g = 0; g < 2; ++g) {
+            uint32_t side = start;
+            BankCounts n[4];
+            #pragma unroll
+            for (int i = 0; i < 4; ++i) n[i].lo = n[i].hi = 0u;
+            for (int l = 0; l < 32; ++l) {
+                const uint32_t q = homes[g][l] + (((side >> l) & 1u) * SIDE) * 0x01010101u;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) n[i].add((q >> (8 * i)) & 31u, 1);
+            }
+            for (int turn = 0; turn < 64; ++turn) {
+                const int l = turn & 31;
+                const uint32_t s = (side >> l) & 1u, a = homes[g][l] + (s * SIDE) * 0x01010101u, o = homes[g][l] + ((s ^ 1u) * SIDE) * 0x01010101u;
+                uint32_t stay = 0u, go = 0u;
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const unsigned from = n[i].get((a >> (8 * i)) & 31u) - 1u, to = n[i].get((o >> (8 * i)) & 31u);
+                    stay += 1u << (3u * (from < 9u ? from : 9u));
+                    go += 1u << (3u * (to < 9u ? to : 9u));
+                }
+                if (go < stay) {
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        n[i].add((a >> (8 * i)) & 31u, -1);
+                        n[i].add((o >> (8 * i)) & 31u, 1);
+                    }
+                    side ^= 1u << l;
+                }
+            }
+            unsigned best = (n[0].most() + n[1].most() + n[2].most() + n[3].most()) * 32u + lane;
+            #pragma unroll
+            for (int d = 16; d > 0; d >>= 1) {
+                const unsigned other = __shfl_xor_sync(0xffffffffu, best, d);
+                best = other < best ? other : best;
+            }
+            side = __shfl_sync(0xffffffffu, side, best & 31u);
+            mine |= ((side >> lane) & 1u) << (2u * f + unsigned(g));
+        }
+        __syncthreads();
+    }
+    out[((size_t(id) * gridDim.x + tr) * words + word) * 32u + lane] = mine;
 }
 
 /* ---------- Host side ---------- */
@@ -729,7 +896,7 @@ void log_launch(const char *what, unsigned tokens, unsigned nc, unsigned warps) 
 }
 
 Bank bank_of(const ::ftq_cuda_moe_table *t) {
-    return Bank{t->few_payload, t->few_payload_stride, t->few_scales, t->few_scales_stride, t->few_row_pitch};
+    return Bank{t->few_payload, t->few_payload_stride, t->few_scales, t->few_scales_stride, t->few_row_pitch, t->few_sides.p};
 }
 
 /* Among how many blocks the jobs of a tile row (or a group of them) are shared: about as many blocks as run at a time. FTQ_MOE_FEW_JOBS=0: a block
@@ -741,12 +908,6 @@ unsigned job_shares(unsigned sms, unsigned groups, unsigned pairs, bool sixteen,
     if (per_sm == 0u) return 0u;
     const unsigned n = (sms * per_sm + groups / 2u) / groups;
     return n < 1u ? 1u : n < pairs ? n : pairs;
-}
-
-bool table_ok(const ::ftq_cuda_moe_table *t) {
-    return t && t->few_ok && t->uniform_fixed && t->uniform_lut_h2 && t->uniform_lut_bits == 10u && t->uniform_fb == 0u &&
-           (t->uniform_nc == 32u || t->uniform_nc == 40u) && !t->has_rot_in && !t->has_rot_out && t->all_fp16_mma_safe &&
-           t->cols == t->pc_max && t->rows == t->pr_max && t->rows % 16u == 0u;
 }
 
 /*
@@ -781,7 +942,29 @@ ftq_status launch(const ftq_cuda_ctx *ctx, void (*kernel)(P...), dim3 grid, unsi
 
 namespace ftq_few {
 
+void build_sides(const ftq_cuda_ctx *ctx, ::ftq_cuda_moe_table *t) {
+    /* the shapes launch_glu and launch_reduce serve on this card */
+    const bool shape = t && ((t->cols == 2048u && t->rows == 512u) || (t->cols == 512u && t->rows == 2048u));
+    if (!sm75(ctx) || !shape || !table_ok(t) || !env_on("FTQ_MOE_FEW") || !env_on("FTQ_TI_TWO_TABLES")) return;
+    const unsigned words = t->cols / SIDE_COLS, tile_rows = t->rows / 16u;
+    /* 4 MiB for 256 experts. Tables are made on first use, after everything else is in place: leave the last 512 MiB of the card alone */
+    const size_t n_sides = size_t(t->max_slots) * tile_rows * words * 32u;
+    size_t mem_free = 0u, mem_total = 0u;
+    if (cudaMemGetInfo(&mem_free, &mem_total) != cudaSuccess || mem_free < n_sides * sizeof(uint32_t) + (size_t(512u) << 20)) return;
+    if (t->few_sides.alloc(n_sides) != FTQ_OK) {
+        t->few_sides.p = nullptr;
+        (void)cudaGetLastError();
+        return;
+    }
+    Bank b = bank_of(t);
+    dispatch_rate<RateList<RateTag<32, 0>, RateTag<40, 0>>>(t->uniform_nc, 0u, [&](auto rate) {
+        few_sides_kernel<decltype(rate)::nc><<<dim3(tile_rows, words, t->max_slots), 32, 0, nullptr>>>(b, words, t->few_sides.p);
+    });
+    if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(nullptr) != cudaSuccess) (void)t->few_sides.release();
+}
+
 bool launch_glu(const ftq_cuda_ctx *ctx, const GluCall &c, cudaStream_t stream, ftq_status *st) {
+    if (launch_glu_mma(ctx, c, stream, st)) return true;
     const ::ftq_cuda_moe_table *g = c.gate, *u = c.up;
     const uint64_t pairs = uint64_t(c.n_tokens) * c.top_k;
     const bool fixed = sm75(ctx) && env_on("FTQ_TI_FIXED_GLU");
@@ -823,10 +1006,16 @@ bool launch_glu(const ftq_cuda_ctx *ctx, const GluCall &c, cudaStream_t stream, 
             };
             if (c.n_tokens == 16u && c.top_k == 8u && u->max_slots == 256u && ctx->prop.major == 12 && env_on("FTQ_MOE_MASK16"))
                 jobs(moe_few_glu_jobs_kernel<NC, 4, 4, 5, 4, true>);
+            else if (ti && pairs <= 64u && g->few_sides.p && u->few_sides.p) jobs(moe_few_glu_jobs_kernel<NC, 4, 4, 5, 2, false, true>);
             else if (pairs > 128u) jobs(moe_few_glu_jobs_kernel<NC, 4, 4, 5, 8>);
             else if (pairs > 64u) jobs(moe_few_glu_jobs_kernel<NC, 4, 4, 5, 4>);
             else jobs(moe_few_glu_jobs_kernel<NC, 4, 4, 5, 2>);
             return;
+        }
+        if (ti && g->few_sides.p && u->few_sides.p) {
+            if (c.n_tokens == 1u && warps == 8u) return go(moe_few_glu_kernel<NC, 8, 1, 4, 1, true, true>, 8u);
+            if (c.n_tokens == 2u && warps == 4u && m == 2 && fixed) return go(moe_few_glu_kernel<NC, 4, 2, 6, 1, true, true>, 4u);
+            if (warps == 4u && m == 2 && pairs <= 64u) return go(moe_few_glu_kernel<NC, 4, 2, 6, 2, false, true>, 4u);
         }
         /* many pairs: always shared, 4 tokens per pass (8 are not faster), 4 warps as there are more than enough blocks */
         if (ti && c.n_tokens == 1u && warps == 8u) {
@@ -853,6 +1042,7 @@ bool launch_glu(const ftq_cuda_ctx *ctx, const GluCall &c, cudaStream_t stream, 
 }
 
 bool launch_mat(const ftq_cuda_ctx *ctx, const MatCall &c, cudaStream_t stream, ftq_status *st) {
+    if (launch_mat_mma(ctx, c, stream, st)) return true;
     const ::ftq_cuda_moe_table *w = c.tbl;
     const uint64_t pairs = uint64_t(c.n_tokens) * c.top_k;
     if (!switched_on(ctx) || !env_on("FTQ_MOE_FEW_MAT") || c.n_tokens < 1u || c.top_k < 1u || pairs > 256u || !table_ok(w)) return false;
@@ -904,6 +1094,10 @@ bool launch_reduce(const ftq_cuda_ctx *ctx, const ReduceCall &c, cudaStream_t st
         };
         unsigned warps = units <= sms ? 32u : units <= sms * 2u ? 16u : 8u;
         if (const char *w_env = std::getenv("FTQ_MOE_FEW_REDUCE_WARPS")) warps = unsigned(std::atoi(w_env));
+        if (ti && w->few_sides.p && env_on("FTQ_MOE_FEW_EARLY_SCALE")) {
+            if (warps == 16u) return go(moe_few_reduce_kernel<NC, 16, 2, true, false, true>, 16u);
+            if (warps == 8u) return go(moe_few_reduce_kernel<NC, 8, 4, true, false, true>, 8u);
+        }
         if ((ti || ctx->prop.major >= 9) && env_on("FTQ_MOE_FEW_EARLY_SCALE")) {
             if (c.n_tokens == 1u && w->cols == 512u && warps == 32u && env_on("FTQ_MOE_FEW_SINGLE"))
                 go(moe_few_reduce_kernel<NC, 32, 1, true, true>, 32u);

@@ -108,8 +108,17 @@ namespace ftq_few {
  *   FTQ_MOE_FEW_JOBS=0  a block per (token, expert) pair also with many pairs, <n>: jobs shared among n blocks per SM
  *   FTQ_MOE_FEW_MAT=0   launch_mat off
  *   FTQ_MOE_FEW_LOG=1   one line on stderr per launch
+ *   FTQ_MOE_FEW_MMA     2 to 64 tokens on the matrix unit (ftq_cuda_moe_few_mma.cu): 0 off, 1 on, 2 only gate/up, 3 only one matrix.
+ *                       Not set: on for compute capability 12.1 (DGX Spark)
  */
 constexpr uint32_t GLU_MAX_TOKENS = 32u;
+constexpr uint32_t MMA_MAX_TOKENS = 64u; /* ftq_cuda_moe_few_mma.cu */
+/* What all kernels here need: one 2 or 2.5 bit format, one lookup table, matrices at even distances. */
+inline bool table_ok(const ::ftq_cuda_moe_table *t) {
+    return t && t->few_ok && t->uniform_fixed && t->uniform_lut_h2 && t->uniform_lut_bits == 10u && t->uniform_fb == 0u &&
+           (t->uniform_nc == 32u || t->uniform_nc == 40u) && !t->has_rot_in && !t->has_rot_out && t->all_fp16_mma_safe &&
+           t->cols == t->pc_max && t->rows == t->pr_max && t->rows % 16u == 0u;
+}
 struct GluCall {
     const ::ftq_cuda_moe_table *gate, *up;
     uint32_t n_tokens, top_k, glu_op;
@@ -117,8 +126,14 @@ struct GluCall {
     const int32_t *ids; ptrdiff_t ids_slot_s, ids_tok_s;
     const float *x; ptrdiff_t x_tok_s;
     float *y; ptrdiff_t y_slot_s, y_tok_s;
+    ftq_cuda_internal::CudaScratchArena *arena; /* room for the matrix unit's inputs; null: not used */
 };
+bool launch_glu_mma(const ftq_cuda_ctx *ctx, const GluCall &c, cudaStream_t stream, ftq_status *st);
 bool launch_glu(const ftq_cuda_ctx *ctx, const GluCall &c, cudaStream_t stream, ftq_status *st);
+
+/* RTX 20 series, called when a table is made: 2 bits per 16 weights that spread the lookups of a warp over the banks of
+   shared memory. FTQ_TI_TWO_TABLES=0 leaves it out. Without the memory for it the table works as before. */
+void build_sides(const ftq_cuda_ctx *ctx, ::ftq_cuda_moe_table *t);
 
 /* One matrix, a result per (token, expert). */
 struct MatCall {
@@ -127,7 +142,9 @@ struct MatCall {
     const int32_t *ids; ptrdiff_t ids_slot_s, ids_tok_s;
     const float *x; ptrdiff_t x_slot_s, x_tok_s;
     float *y; ptrdiff_t y_slot_s, y_tok_s;
+    ftq_cuda_internal::CudaScratchArena *arena;
 };
+bool launch_mat_mma(const ftq_cuda_ctx *ctx, const MatCall &c, cudaStream_t stream, ftq_status *st);
 bool launch_mat(const ftq_cuda_ctx *ctx, const MatCall &c, cudaStream_t stream, ftq_status *st);
 
 struct ReduceCall {

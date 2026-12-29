@@ -2389,6 +2389,10 @@ struct ftq_cuda_moe_table {
     std::vector<ftq_cuda_internal::Buffer<float2>> custom_precise_bufs;
     std::vector<ftq_cuda_internal::Buffer<uint32_t>> custom_lut_h2_bufs;
     std::vector<ftq_cuda_internal::Buffer<uint16_t>> custom_lut_i8_bufs;
+
+    /* RTX 20 series: which of two copies of the lookup table a lane reads (ftq_cuda_moe_few.cu, build_sides). Null: not built.
+       It changes the speed only, both copies hold the same weights. */
+    ftq_cuda_internal::Buffer<uint32_t> few_sides;
 };
 
 struct ftq_cuda_moe_bundle {

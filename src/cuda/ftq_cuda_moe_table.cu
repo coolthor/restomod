@@ -2,6 +2,7 @@
 // Copyright (C) 2026 Feiteng Li. Additional attribution term: see NOTICE.
 
 #include "ftq_cuda_internal.cuh"
+#include "ftq_cuda_moe_few.cuh"
 #include "ftq_cuda_moe_prefill_fast.cuh"
 
 using namespace ftq_cuda_internal;
@@ -1269,6 +1270,7 @@ static ftq_status build_moe_table_part(
                 tbl->max_abs_scale = std::isfinite(mx) ? mx : 0.0f;
             }
         }
+        ftq_few::build_sides(ctx, tbl.get());
         FTQ_CUDA_RETURN_IF_ERROR(cudaStreamSynchronize(nullptr));
         *out_table = std::move(tbl);
         return FTQ_OK;
