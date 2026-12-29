@@ -644,6 +644,79 @@ We also sent 103 test requests to both versions on the RTX 2080 Ti and the RTX 5
 
 When several prompts arrive together, `e10` splits them into steps differently. As with any change in batch size, the last digits of the logits can shift, which can change the wording of an answer.
 
+## Faster long prompts and cheaper speculation (December 29, 2026)
+
+Version `e11` reads long prompts faster on all three cards, and it makes speculation cheaper when several people use the server at once. The commands and the model file stay the same.
+
+**Each input is read from memory fewer times.** On the GX10, reading a long prompt is mostly a matter of how often the same bytes come from memory. In the long 8-bit kernel, blocks that run at the same time now work on neighbouring tiles, so they share the rows they load. The expert kernels do the same with tiles belonging to the same expert, and the sparse attention kernel groups its tiles by key/value head.
+
+**The MTP layer does less work while reading prompts.** It has to store its keys and values for every prompt token, but nobody needs its output at that stage. `e11` stops after storing them. This helps on every card.
+
+**Users with different token counts no longer slow each other down.** With speculation on, most users add a word and its guesses to a step, while a new user adds the last four tokens of their prompt. llama.cpp can't cut any of these in the middle, so it used to fall back to one pass per user: 16 passes for 16 users. `e11` batches users with the same token count together, so this example takes just two passes.
+
+**Long prompts with a draft model no longer wait on the host.** The model and the draft model share their working memory, so each used to wait until the other was done before it prepared its next batch. A long batch can now be queued on the GPU behind the other model, and the host prepares the next one in the meantime.
+
+### Reading time
+
+Seconds to read a prompt of the given length on an otherwise idle server, with speculation on:
+
+| | Tokens | `e10` | `e11` |
+|---|---:|---:|---:|
+| **RTX 2080 Ti**, MTP 1 | 7,691 | 2.86 | **2.74** |
+| | 64,523 | 25.2 | **23.7** |
+| **GX10**, draft model | 7,691 | 1.53 | **1.36** |
+| | 64,523 | 13.1 | **11.4** |
+| | 130,059 | 28.0 | **24.2** |
+| **RTX 5090**, draft model | 64,523 | 2.89 | **2.67** |
+| | 130,059 | 5.95 | **5.58** |
+
+### Tokens per second
+
+Combined output speed of all users, thinking off, in the order old, new, new, old:
+
+| | Users | `e10` | `e11` |
+|---|---:|---:|---:|
+| **RTX 2080 Ti**, MTP 1 | 1 | 123 | **126** |
+| | 4 | 207 | **212** |
+| with ten tools | 1 | 107 | **110** |
+| | 4 | 173 | **180** |
+| **GX10**, draft model | 1 | 132 | 131 |
+| | 4 | 226 | **242** |
+| | 8 | 276 | **291** |
+| with ten tools | 8 | 232 | **245** |
+| **RTX 5090**, draft model | 1 | 431 | 430 |
+| | 2 | 554 | **581** |
+| | 4 | 679 | **770** |
+| **RTX 5090**, MTP 1 | 1 | 349 | **359** |
+| | 4 | 703 | **730** |
+| | 8 | 987 | **1,024** |
+
+On the RTX 5090, the draft model pays off for one to four users. With eight users, MTP 1 is at least as fast, at about 1,020 tokens per second versus about 980 with the draft model and 970 without speculation. For 16 users we only measured without speculation, at about 1,350. On the GX10 the draft model still helps with eight users.
+
+### What changed
+
+| | Cards | Off switch |
+|---|---|---|
+| **Order of tiles.** Blocks of the long 8-bit kernel that run together work on neighbouring tiles. | compute capability 9.0+ | `GGML_CUDA_MMQ_LONG_ORDER=0` |
+| **Expert tile order.** The last, partly filled tile of an expert stays next to its full ones. | GX10, DGX Spark | `FTQ_MOE_PLAN_LOCAL=0` |
+| **Sparse attention.** The kernel processes tiles that read the same key/value head together, and it is told where each row group's list ends instead of searching the mask for it. | GX10, DGX Spark | `GGML_CUDA_QSA_BY_HEAD=0`, `GGML_CUDA_QSA_LIMITS=0` |
+| **MTP while reading prompts.** Stores only keys, values and the attention index. | all | `LLAMA_MTP_STORE_ONLY=0` |
+| **Queue behind the other model.** Applies to batches of more than 40 tokens. | cards with their own memory | `LLAMA_FAMILY_QUEUE=0` |
+| **Users grouped by length.** As described above. | all | `LLAMA_SPLIT_BY_LENGTH=0` |
+| **Draft model for several users.** After each step, it processes all users' new tokens together instead of one user at a time. | all | `LLAMA_DFLASH_MERGE=0` |
+| **Eight users on the GX10.** The 8-bit kernel for small batches takes up to 40 tokens in one pass over the weights instead of 24, and the expert kernels aim for 24 blocks per SM instead of eight. | GX10, DGX Spark | `GGML_CUDA_FEW_COLS=24`, `FTQ_MOE_FEW_JOBS=8` |
+| **More tokens per step.** The merged kernels for hyper-connections, the shared expert, linear attention and attention inputs now handle steps of up to 40 tokens instead of 16. The 8-bit kernel for small batches takes 40 tokens in one pass over the weights instead of 24. Four users with four guesses each produce 20-token steps, and on the RTX 5090 a step like that now takes 9.6 ms instead of 11.0. | compute capability 12.0 | `GGML_CUDA_STEP_ROWS=16`, `GGML_CUDA_FEW_COLS=24` |
+
+### Same answers?
+
+For steps of up to 16 tokens, the logits have the same checksums as in `e10` on the RTX 5090. On the GX10 we compared all 248,320 logits at 40 positions in a long document, and they were identical.
+
+Larger steps on the RTX 5090 now go through different kernels, which add the numbers in a different order. To see whether that hurts quality, we compared the most likely next token against the original 16-bit model at 27,130 positions, with 40 tokens per step. They agreed at 93.18 percent of the positions with the old kernels and at 93.29 percent with the new ones.
+
+We also sent 103 test requests with tools, JSON schemas, thinking limits, streaming and cancellations to both versions on all three cards. Every reply used only the tools it was given and kept to its schema and its thinking limit. With MTP 1 on the RTX 2080 Ti, 102 of the 103 answers were identical. On the RTX 5090 it was 86 without speculation, because of the larger merged steps: with the old limits (`GGML_CUDA_STEP_ROWS=16`, `GGML_CUDA_FEW_COLS=24`), 100 of the 103 were identical again. With the draft model, answers can change from run to run even within one version.
+
+With speculation on, a fixed seed does not guarantee the same text twice. The result is drawn from the same distribution, but the number of guesses depends on timing.
+
 ## Not tested
 
 - Other RTX 20-series cards, or a stock 11 GB 2080 Ti. The basic setup, with the author's file and none of the additions, needs 11.8 GB for four slots. With one slot and 8,192 tokens of context (`-np 1 -c 8192`) it uses 10,154 MiB here, so it might fit on an 11 GB card, but we have not tried one. The faster setup is larger and probably won't fit.

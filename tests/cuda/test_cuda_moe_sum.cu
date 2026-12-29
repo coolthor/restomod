@@ -51,6 +51,7 @@ int ftq_test_cuda_moe_sum(void) {
     const struct SumCase { uint16_t rate; uint32_t R, C, TK, B; bool nx1; const char *tag; } sum_cases[] = {
         {16u, 128u, 512u, 4u, 300u, false, "sum 2.0 bit, tiles of 64"},
         {20u, 256u, 512u, 8u, 520u, false, "sum 2.5 bit, top 8"},
+        {20u, 128u, 512u, 8u, 1025u, false, "sum 2.5 bit, top 8, fused plan with partial tiles"},
         {20u, 128u, 128u, 4u, 48u, true, "sum 2.5 bit, tiles of 32, one input per token"},
         {20u, 144u, 256u, 4u, 300u, false, "sum 2.5 bit, rows not a multiple of 128"},
         {16u, 48u, 128u, 4u, 40u, false, "sum 2.0 bit, fewer rows than one group"},

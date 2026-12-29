@@ -733,11 +733,11 @@ Bank bank_of(const ::ftq_cuda_moe_table *t) {
 }
 
 /* Among how many blocks the jobs of a tile row (or a group of them) are shared: about as many blocks as run at a time. FTQ_MOE_FEW_JOBS=0: a block
- * per pair as before, <n>: n blocks per SM, for measurements. */
-unsigned job_shares(unsigned sms, unsigned groups, unsigned pairs, bool sixteen) {
+ * per pair as before, <n>: n blocks per SM, for measurements. DGX Spark: 24, there eight people write about 3% faster with more and shorter blocks. */
+unsigned job_shares(unsigned sms, unsigned groups, unsigned pairs, bool sixteen, bool spark) {
     const char *v = std::getenv("FTQ_MOE_FEW_JOBS");
     if (!v && sixteen) v = std::getenv("FTQ_MOE_JOBS16");
-    const unsigned per_sm = v ? unsigned(std::atoi(v)) : sixteen ? 10u : 8u;
+    const unsigned per_sm = v ? unsigned(std::atoi(v)) : sixteen ? 10u : spark ? 24u : 8u;
     if (per_sm == 0u) return 0u;
     const unsigned n = (sms * per_sm + groups / 2u) / groups;
     return n < 1u ? 1u : n < pairs ? n : pairs;
@@ -812,7 +812,8 @@ bool launch_glu(const ftq_cuda_ctx *ctx, const GluCall &c, cudaStream_t stream, 
         unsigned warps = units <= sms * 2u ? 16u : units <= sms * 4u ? 8u : 4u;
         if (const char *w_env = std::getenv("FTQ_MOE_FEW_GLU_WARPS")) warps = unsigned(std::atoi(w_env));
         const int m = share ? share_n : 1;
-        const unsigned shares = job_shares(sms, 32u, unsigned(pairs), ctx->prop.major == 12 && c.n_tokens == 16u && c.top_k == 8u);
+        const unsigned shares = job_shares(sms, 32u, unsigned(pairs), ctx->prop.major == 12 && c.n_tokens == 16u && c.top_k == 8u,
+                                         ctx->prop.major == 12 && ctx->prop.minor == 1);
         if (pairs > 32u && shares > 0u && shares < pairs && share_n > 1) {
             log_launch("gate/up jobs", c.n_tokens, NC, shares);
             auto jobs = [&](auto kernel) {
@@ -858,7 +859,8 @@ bool launch_mat(const ftq_cuda_ctx *ctx, const MatCall &c, cudaStream_t stream, 
     if (w->rows % 64u != 0u || w->cols < 64u || w->cols % 32u != 0u || (reinterpret_cast<uintptr_t>(c.x) & 15u) != 0u ||
         (c.x_tok_s & 3) != 0 || (c.x_slot_s & 3) != 0) return false;
 
-    unsigned shares = job_shares(ctx->sm_count, w->rows / 64u, unsigned(pairs), ctx->prop.major == 12 && c.n_tokens == 16u && c.top_k == 8u);
+    unsigned shares = job_shares(ctx->sm_count, w->rows / 64u, unsigned(pairs), ctx->prop.major == 12 && c.n_tokens == 16u && c.top_k == 8u,
+                                 ctx->prop.major == 12 && ctx->prop.minor == 1);
     if (shares == 0u) shares = unsigned(pairs);
     dispatch_rate<RateList<RateTag<32, 0>, RateTag<40, 0>>>(w->uniform_nc, 0u, [&](auto rate) {
         constexpr int NC = decltype(rate)::nc;

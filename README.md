@@ -14,16 +14,16 @@ We're [ai-muninn](https://ai-muninn.com), from Taiwan, and we write about runnin
 
 These are for Needletail, our own 35B model in a 13.4 GB file. More about it [below](#the-model-needletail).
 
-![Tokens per second. RTX 2080 Ti: writing for one person 117, for four people combined 196, reading a long text 2,300. ASUS GX10: 88, 201, 4,300. RTX 5090: 352, 722, 17,600.](docs/assets/restomod/speed-en.png)
+![Tokens per second. RTX 2080 Ti: writing for one person 125, for four people combined 214, reading a long text 2,600. ASUS GX10: 90, 210, 5,200. RTX 5090: 357, 763, 19,800.](docs/assets/restomod/speed-en.png)
 
 | Needletail, 262,144 tokens of context | RTX 2080 Ti 22 GB (2018) | ASUS GX10 | RTX 5090 |
 |---|---:|---:|---:|
-| One person | 117 tok/s | 88 tok/s | 352 tok/s |
-| Four people at once, combined | 196 tok/s | 201 tok/s | 722 tok/s |
-| Reading a 130,000-token text (prefill) | 56 s (2,300 tok/s) | 30 s (4,300 tok/s) | 7 s (17,600 tok/s) |
-| VRAM, image encoder included | 19.4 GiB | 19.5 GiB | 19.9 GiB |
+| One person | 125 tok/s | 90 tok/s | 357 tok/s |
+| Four people at once, combined | 214 tok/s | 210 tok/s | 763 tok/s |
+| Reading a 130,000-token text (prefill) | 50 s (2,600 tok/s) | 25 s (5,200 tok/s) | 7 s (19,800 tok/s) |
+| VRAM, image encoder included | 19.2 GiB | 19.4 GiB | 19.6 GiB |
 
-*Measured on December 28, 2026 with version `e9`, using the command in [Quick start](#quick-start) with thinking off. Speeds are averages over 12 prompts in English, Chinese and code. The RTX 5090 figures are the median of three runs; the others are the average of two. The reading times are for a single document. The 2080 Ti had a 200 W power limit (the reference spec is 250 W).*
+*Measured on December 29, 2026 with version `e11`, using the command in [Quick start](#quick-start) with thinking off. Speeds are averages over 12 prompts in English, Chinese and code. The RTX 5090 figures are the median of three runs; the others are the average of two. The reading times are for a single document. The 2080 Ti had a 200 W power limit (the reference spec is 250 W).*
 
 ## The model: Needletail
 
@@ -136,6 +136,7 @@ Not refusing doesn't make an answer correct. On sensitive history it named the w
 - **Faster for agents.** A tool list or a thinking limit used to move sampling to the CPU. As of `e9`, the GPU samples those requests too, which raises the combined output speed by 3 to 26 percent, depending on the card and the number of users. Agents that start from the same system prompt now share it while speculation is on: four of them on an RTX 2080 Ti finish in 41 seconds instead of 56. On that card, `e9` also makes plain requests (no tools, no thinking limit) 6 to 9 percent faster.
 - **Fixed in `e9`: a server hang.** With speculation off, versions up to `e8` could stop answering when three or more requests shared parts of their prompts. Please update if several people or agents use your server.
 - **Shorter waits behind long prompts.** Version `e10` lets short prompts and follow-up questions go first while the server is reading someone else's long prompt. On an RTX 2080 Ti, a 300-word question sent right after a 6,000-word prompt gets its first token after 1.1 seconds instead of 2.7. The long prompt itself takes about as long as before.
+- **Faster long prompts and cheaper speculation.** Version `e11` reads long prompts faster on all three cards. A 64,000-token prompt takes 23.7 seconds instead of 25.2 on the RTX 2080 Ti and 11.4 instead of 13.1 on the GX10. Speculation also costs less when several people use the server: with the draft model, four people on an RTX 5090 now get 770 tokens per second in total instead of 679.
 - **The refusal switch** described above.
 
 See **[docs/RTX20.md](docs/RTX20.md)** for how each of these works, how we measured it, and what went wrong along the way. There is also a [blog post about the speed work](https://ai-muninn.com/en/blog/ftq-qwen4-35b-single-user-2080ti).
@@ -152,7 +153,7 @@ See **[docs/RTX20.md](docs/RTX20.md)** for how each of these works, how we measu
 
 ## Good to know
 
-- **It is built for sharing one card.** With four requests at once, a 2080 Ti gives 196 tokens per second in total. [Strata](https://github.com/Niko1221/Strata), another engine that runs on this card, totaled about 120 with four requests in our test, using a larger 4-bit file of a related model.
+- **It is built for sharing one card.** With four requests at once, a 2080 Ti gives 214 tokens per second in total. [Strata](https://github.com/Niko1221/Strata), another engine that runs on this card, totaled about 120 with four requests in our test, using a larger 4-bit file of a related model.
 - **If your card has 24 GB or more**, an ordinary 4-bit file of the same base model (about 20 GB) also fits and is less compressed. This one leaves more room for context and for several requests at once.
 - **Don't count on it to find everything in a long text.** We gave it 170 texts of about 40,000 to 160,000 tokens, full of near-identical decoys, and asked it to copy out certain numbers. It got 905 of 1,020 right.
 - This is a heavily compressed model: the expert layers, 92% of its weights, are stored at 2 to 2.5 bits each. How close it stays to the original is on the [model page](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF).

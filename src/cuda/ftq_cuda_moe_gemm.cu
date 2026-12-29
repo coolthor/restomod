@@ -133,7 +133,7 @@ __global__ void __launch_bounds__(1024) moe_plan_tiles_small_kernel(
     uint8_t *d_slot_bucket,
     uint32_t *d_pair_ids, uint32_t *d_pair_slots,
     MoeTileDesc *d_tiles, uint32_t *d_bucket_begin, uint32_t *d_bucket_count, uint32_t *d_num_valid,
-    const void *x, unsigned rows, int8_t *qx, float *scales) {
+    const void *x, unsigned rows, int8_t *qx, float *scales, bool by_expert) {
     if constexpr (Cols != 0u) {
         if (blockIdx.x != 0u) {
             if constexpr (Cols == 512u) moe_prepare_rows<PrepF32, 512u>(x, rows, qx, scales);
@@ -258,7 +258,7 @@ __global__ void __launch_bounds__(1024) moe_plan_tiles_small_kernel(
     }
     __syncthreads();
 
-    if (fast_single_bucket && fast_tm <= 64u) {
+    if (fast_single_bucket && fast_tm <= 64u && !by_expert) {
         /* Fullest tiles first: blocks start in this order, and a full tile that starts last would run alone at the end. */
         if (tid < 9u) sm_fill[tid] = 0u;
         __syncthreads();
@@ -1766,6 +1766,9 @@ ftq_status moe_grouped_prefill(
         const bool fast = combine && plan_wide && ctx->prop.major >= 9 && all_w8_fast && !tbl->has_rot_in &&
                           n_tokens >= 1024u && n_tokens <= 8192u && top_k == 8u && k_pad32 == tbl->cols &&
                           (reinterpret_cast<uintptr_t>(d_x) & 15u) == 0u && x_tok_s == ptrdiff_t(n_x_slots) * tbl->cols;
+        /* Keep the last partial tile beside the full tiles that read the same expert weights. */
+        static const bool grouped = []() { const char *v = std::getenv("FTQ_MOE_PLAN_LOCAL"); return !v || v[0] != '0'; }();
+        const bool by_expert = grouped && fast && ctx->prop.major == 12 && ctx->prop.minor == 1;
         auto plan = [&](auto width) {
             constexpr unsigned cols = decltype(width)::value;
             const unsigned blocks = cols ? 1u + unsigned((n_unique_x * cols + 4095u) / 4096u) : 1u;
@@ -1775,7 +1778,7 @@ ftq_status moe_grouped_prefill(
                 tbl->d_slot_w8a8_ok.p, tbl->d_slot_fp16_mma_ok.p,
                 want_w8a8, allow_f16_mma, all_w8_fast, all_f16_fast,
                 d_slot_bucket, d_pair_ids, d_pair_slots, d_tiles, d_bucket_begin, d_bucket_count, d_num_valid,
-                d_x, unsigned(n_unique_x), reinterpret_cast<int8_t *>(cur), reinterpret_cast<float *>(cur + qx_aligned));
+                d_x, unsigned(n_unique_x), reinterpret_cast<int8_t *>(cur), reinterpret_cast<float *>(cur + qx_aligned), by_expert && cols != 0u);
             prepared = cols != 0u;
         };
         if (fast && sum_in && tbl->cols == 512u && n_x_slots == 8u && x_slot_s == 512) plan(std::integral_constant<unsigned, 512>{});
