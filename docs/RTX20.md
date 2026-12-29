@@ -350,7 +350,7 @@ A later run on the same day, with about 12 GB of VRAM used by other workloads on
 
 On the RTX 2080 Ti, the same change (up to 3 guesses, threshold 0) helps a single request a little (103 vs. 95.5 with MTP 1) and costs a little with four at once (144–148 vs. 152–157), so we stick with MTP 1 there.
 
-Reading took 3.1 s for 31,523 tokens, 13.1 s for 126,583 and 29.7 s for 254,416. (On long texts, version `e6` is about twice as fast on this card, see [below](#reading-long-texts-faster-december-28-2026).) The 144 questions came out at 105 and 106, in the same range as on the 2080 Ti.
+Reading took 3.1 s for 31,523 tokens, 13.1 s for 126,583 and 29.7 s for 254,416. (On long texts, version 0.4 is about twice as fast on this card, see [below](#reading-long-texts-faster-december-28-2026).) The 144 questions came out at 105 and 106, in the same range as on the 2080 Ti.
 
 ## Several users at once, and a smaller draft model (December 27, 2026)
 
@@ -407,7 +407,7 @@ To build for the GX10, use `-DCMAKE_CUDA_ARCHITECTURES=121`; we used CUDA 13.2 a
 
 ## Reading long texts faster (December 28, 2026)
 
-Before it answers, the model has to read the whole prompt. On long texts that was the slow part of this engine, so version `e6` reworks it. The model file and the commands stay the same.
+Before it answers, the model has to read the whole prompt. On long texts that was the slow part of this engine, so version 0.4 reworks it. The model file and the commands stay the same.
 
 Seconds to read one text, with the command from the front page (one request, MTP 1, 262,144 tokens of context, image encoder loaded):
 
@@ -453,14 +453,14 @@ Some of these kernels are adapted from other open-source work. [THIRD_PARTY.md](
 
 ## Faster token generation on the RTX 5090 (December 28, 2026)
 
-Version `e7` shortens the step that writes the next token for each user. The commands and the model file stay the same.
+Version 0.5 shortens the step that writes the next token for each user. The commands and the model file stay the same.
 
 Total tokens per second on the RTX 5090, thinking off, no speculative decoding, 16 slots. We ran the two versions alternately, four times each, and took the medians:
 
 | Users | 1 | 4 | 16 |
 |---|---:|---:|---:|
-| `e6` | 255 | 664 | 1,212 |
-| **`e7`** | **270** | **685** | **1,241** |
+| Version 0.4 | 255 | 664 | 1,212 |
+| **Version 0.5** | **270** | **685** | **1,241** |
 
 With MTP 1, as in the README command, one user went from 307 to 315. Four users stayed at about 640. With the draft model, one user went from 376 to 382.
 
@@ -475,15 +475,15 @@ The card had been under load for a long time when we ran these, so compare them 
 
 All four need compute capability 9.0 or higher. The GX10 gains 1 to 3 percent. The RTX 2080 Ti runs the same code as before.
 
-**Same answers?** Exactly the same. We gave both versions the same tokens, with 1 to 16 users per step, and compared a checksum of every score the model produced. All of them matched on the RTX 5090 and on the GX10. On each of the three cards, `e7` also gave the same 30 test answers as `e6`.
+**Same answers?** Exactly the same. We gave both versions the same tokens, with 1 to 16 users per step, and compared a checksum of every score the model produced. All of them matched on the RTX 5090 and on the GX10. On each of the three cards, version 0.5 also gave the same 30 test answers as 0.4.
 
 ## Less waiting between steps (December 28, 2026)
 
-With one user, a step on the RTX 5090 now takes about 3 ms, so the time between steps matters. The card has to hand over the new token, and the server has to send the next inputs before the card can start again. Version `e8` shortens that wait. The commands and the model file stay the same.
+With one user, a step on the RTX 5090 now takes about 3 ms, so the time between steps matters. The card has to hand over the new token, and the server has to send the next inputs before the card can start again. Version 0.6 shortens that wait. The commands and the model file stay the same.
 
 Total tokens per second on the RTX 5090, thinking off. We ran the versions in the order old, new, new, old and averaged the two runs of each:
 
-| Users | `e7` | `e8` |
+| Users | Version 0.5 | Version 0.6 |
 |---|---:|---:|
 | 1, no speculation | 269 | **295** |
 | 4, no speculation | 662 | **714** |
@@ -494,7 +494,7 @@ Total tokens per second on the RTX 5090, thinking off. We ran the versions in th
 
 The GX10 gains 2 to 3 percent with MTP 1. On the RTX 2080 Ti the difference is too small to measure.
 
-We also re-ran the README benchmarks with `e8`. Total tokens per second:
+We also re-ran the README benchmarks with version 0.6. Total tokens per second:
 
 | Users | 1 | 2 | 4 |
 |---|---:|---:|---:|
@@ -522,21 +522,21 @@ We also re-ran the README benchmarks with `e8`. Total tokens per second:
 
 ## Faster for agents (December 28, 2026)
 
-Agents send a list of tools with almost every request. Many limit how long the model may think, and several often start from the same long system prompt. Our speed tests had none of that. When we went through four days of requests to our own server, 96 percent had tools or a thinking limit. Version `e9` fixes three things that slowed those requests down, and one that could stop them for good. The commands and the model file stay the same.
+Agents send a list of tools with almost every request. Many limit how long the model may think, and several often start from the same long system prompt. Our speed tests had none of that. When we went through four days of requests to our own server, 96 percent had tools or a thinking limit. Version 0.7 fixes three things that slowed those requests down, and one that could stop them for good. The commands and the model file stay the same.
 
-**Sampling stays on the GPU.** Through `e8`, a tool list or a thinking limit moved sampling to the CPU: at every step the server copied the scores of all 248,320 tokens to the host and picked the next token there. In `e9` the GPU samples the token and the CPU checks it against the grammar. If the grammar rejects it, the CPU samples again from the full scores.
+**Sampling stays on the GPU.** Through 0.6, a tool list or a thinking limit moved sampling to the CPU: at every step the server copied the scores of all 248,320 tokens to the host and picked the next token there. In version 0.7 the GPU samples the token and the CPU checks it against the grammar. If the grammar rejects it, the CPU samples again from the full scores.
 
 **Prompt sharing now works with speculation.** The server could already copy the start of a prompt from one request to another, but only with speculation off. Now it also works with the built-in guess (MTP) and with the draft model.
 
 **Checkpoints are written in the background.** A checkpoint holds 66 MB of linear attention state, and writing one used to pause every other request. The server now copies it to one of two spare buffers on the GPU and moves it to the host while the next steps run. The two buffers take about 140 MB of GPU memory.
 
-**Fixed: two requests could wait for each other forever.** A request that copies the start of its prompt from another one could end up waiting for tokens the other had already replaced, while the other waited for the copy to happen. We ran into it with 16 agents on the RTX 5090. Versions up to `e8` have the bug as well when speculation is off, so please update if you serve three or more requests at a time. `tools/rtx20/wait_test.py` reproduces it with three requests.
+**Fixed: two requests could wait for each other forever.** A request that copies the start of its prompt from another one could end up waiting for tokens the other had already replaced, while the other waited for the copy to happen. We ran into it with 16 agents on the RTX 5090. Versions up to 0.6 have the bug as well when speculation is off, so please update if you serve three or more requests at a time. `tools/rtx20/wait_test.py` reproduces it with three requests.
 
 ### Agents
 
 We simulated coding agents with ten tools, a shared system prompt of about 8,000 tokens and eight turns each. The table shows the seconds until the last agent finished:
 
-| | Agents | `e8` | `e9` |
+| | Agents | Version 0.6 | Version 0.7 |
 |---|---:|---:|---:|
 | **RTX 2080 Ti**, MTP 1 | 1 | 14.3 | 13.5 |
 | | 4 | 55.7 | **40.9** |
@@ -546,13 +546,13 @@ We simulated coding agents with ten tools, a shared system prompt of about 8,000
 | | 4 | 14.7 | **11.1** |
 | **RTX 5090**, no speculation | 16 | 48.9 | **42.0** |
 
-Because the answers are sampled, their length varies from run to run. The single-agent runs varied the most. Each figure is the average of four to six sessions per version. The exception is `e8` with 16 agents: one of its four sessions hung, so that figure is the average of the other three.
+Because the answers are sampled, their length varies from run to run. The single-agent runs varied the most. Each figure is the average of four to six sessions per version. The exception is version 0.6 with 16 agents: one of its four sessions hung, so that figure is the average of the other three.
 
 ### Tokens per second
 
-Combined output speed of all users, with thinking off. For the rows labeled "with a thinking limit", the requests had a limit and no tools. Thinking stays off there too, but in `e8` the limit alone was enough to move sampling to the CPU. We ran the versions in the order old, new, new, old and averaged the runs of each, two per version and four for the RTX 5090 with MTP 1. The RTX 5090 slows down as it warms up, so compare the figures within a row, not with other tables on this page.
+Combined output speed of all users, with thinking off. For the rows labeled "with a thinking limit", the requests had a limit and no tools. Thinking stays off there too, but in version 0.6 the limit alone was enough to move sampling to the CPU. We ran the versions in the order old, new, new, old and averaged the runs of each, two per version and four for the RTX 5090 with MTP 1. The RTX 5090 slows down as it warms up, so compare the figures within a row, not with other tables on this page.
 
-| | Users | `e8` | `e9` |
+| | Users | Version 0.6 | Version 0.7 |
 |---|---:|---:|---:|
 | **RTX 2080 Ti**, MTP 1 | 1 | 107 | **117** |
 | | 4 | 184 | **195** |
@@ -586,14 +586,14 @@ Combined output speed of all users, with thinking off. For the rows labeled "wit
 | **Checkpoints in the background.** Two spare buffers. If both are busy, the server writes the checkpoint the old way. | all | `LLAMA_CHECKPOINT_BACKGROUND=0` |
 | **Checking guesses for several users.** The expert kernels for small batches used to run only when each request added one token per step. They now also run when each request adds a few guessed tokens. | compute capability 9.0+ | `LLAMA_MOE_FEW_GUESS=0` |
 | **Fixed sizes on the RTX 2080 Ti.** The kernels for the experts, the hyper-connections, the shared expert and the linear attention have versions with fixed loop lengths for one and two tokens. The expert kernels take up to eight tokens in one pass over the weights. | RTX 20 series | `FTQ_TI_GLU=0`, `FTQ_TI_DOWN=0`, `FTQ_TI_FIXED_GLU=0`, `GGML_CUDA_TI_FIXED_Q8=0` |
-| **Packed inputs on the RTX 2080 Ti.** The inputs of a step go to the card in one packet. `e8` did this only on newer cards. | RTX 20 series | `GGML_CUDA_PACK_INPUTS=0` |
+| **Packed inputs on the RTX 2080 Ti.** The inputs of a step go to the card in one packet. Version 0.6 did this only on newer cards. | RTX 20 series | `GGML_CUDA_PACK_INPUTS=0` |
 | **Reading long prompts.** Each block of the sparse attention kernel computes one complete tile of the output. The lists of selected tokens and their masks are written in one pass, and the plan for the experts is made while their inputs are converted. Without speculation, the RTX 5090 now reads a 130,000-token prompt in 5.7 seconds instead of 6.0. | compute capability 9.0+ | `GGML_CUDA_QSA_WHOLE=0`, `GGML_CUDA_QSA_ROWS=0`, `FTQ_MOE_PLAN_PREP=0` |
 
 ### Same answers?
 
-On the RTX 2080 Ti the checksums of the scores match between `e8` and `e9` in all eight shapes we tested, from 1 to 8 tokens per step. On the RTX 5090 they match for short prompts when each request adds one token per step. When several requests check guesses together, or when the model reads a long prompt, `e9` adds the numbers in a different order. The last digits change, so the same prompt can get a different answer than with `e8`.
+On the RTX 2080 Ti the checksums of the scores match between 0.6 and 0.7 in all eight shapes we tested, from 1 to 8 tokens per step. On the RTX 5090 they match for short prompts when each request adds one token per step. When several requests check guesses together, or when the model reads a long prompt, version 0.7 adds the numbers in a different order. The last digits change, so the same prompt can get a different answer than with version 0.6.
 
-To see whether that costs quality, we compared each version against a 5-bit file of the same model at 640 positions of a 130,000-token document. The mean KL divergence from the 5-bit file was 0.262 with `e8` and 0.256 with `e9` in the first 320 positions, and 0.165 and 0.168 in the 320 positions after token 122,880. As a yardstick, we changed only the order of additions in three other kernels, and that moved it by up to 0.016. In a second test the model had to find 300 numbers in 50 long documents. In two runs each, `e8` got 263 and 266 right, and `e9` got 271 and 266.
+To see whether that costs quality, we compared each version against a 5-bit file of the same model at 640 positions of a 130,000-token document. The mean KL divergence from the 5-bit file was 0.262 with version 0.6 and 0.256 with version 0.7 in the first 320 positions, and 0.165 and 0.168 in the 320 positions after token 122,880. As a yardstick, we changed only the order of additions in three other kernels, and that moved it by up to 0.016. In a second test the model had to find 300 numbers in 50 long documents. In two runs each, version 0.6 got 263 and 266 right, and version 0.7 got 271 and 266.
 
 A shared prompt gives the same state as reading it again. We compared the target, draft and guesser states byte by byte in 18 tests and found no differences.
 
@@ -601,7 +601,7 @@ We also ran 103 test requests with tools, JSON schemas, thinking limits, streami
 
 ## Shorter waits behind long prompts (December 28, 2026)
 
-A long prompt from one user can hold up everyone else on the server. Through `e9`, a short question that arrived while the server was reading it could wait until almost the whole prompt was read, because the long prompt filled one batch after another. Version `e10` changes the order in which prompts are read. Batches stay as large as before, so the long prompt takes about the same time.
+A long prompt from one user can hold up everyone else on the server. Through 0.7, a short question that arrived while the server was reading it could wait until almost the whole prompt was read, because the long prompt filled one batch after another. Version 0.8 changes the order in which prompts are read. Batches stay as large as before, so the long prompt takes about the same time.
 
 **Short prompts go first.** Prompts that together fit into half of the free batch space (up to 1,024 tokens by default) get their own step before the long prompt's next batch. If the server can reuse part of a prompt from the slot's cache, only the rest counts, so a follow-up question is usually short even when the conversation is long.
 
@@ -613,7 +613,7 @@ A long prompt from one user can hold up everyone else on the server. Through `e9
 
 The table shows the seconds from sending a request to its first token, on a server with four slots. One user sends a new long prompt: 6,000 words on the RTX 2080 Ti and the GX10, and 30,000 words on the RTX 5090, which reads 6,000 words in 0.4 seconds. After 0.2 seconds, three others each send either a new 300-word prompt or a 60-word follow-up in a 3,000-word conversation. The rows for short requests show the slowest of the three. The rows for the long prompt come from the test with the 300-word prompts.
 
-| | | `e9` | `e10` |
+| | | Version 0.7 | Version 0.8 |
 |---|---|---:|---:|
 | **RTX 2080 Ti**, MTP 1 | 300-word prompt | 2.73 | **1.09** |
 | | follow-up | 1.80 | **1.06** |
@@ -625,7 +625,7 @@ The table shows the seconds from sending a request to its first token, on a serv
 | | follow-up | 0.43 | **0.27** |
 | | the long prompt | 1.67 | 1.57 |
 
-Each value is the median of three trials, averaged over two runs per version. On the GX10 we used builds of `e10` for both columns: five runs with the new order switched off and one with it on. In the [agent test](#agents), four agents take about as long as before: 41.3 seconds without the new order and 40.1 with it on the RTX 2080 Ti, 23.6 and 23.7 on the GX10, 9.7 and 9.5 on the RTX 5090.
+Each value is the median of three trials, averaged over two runs per version. On the GX10 we used builds of 0.8 for both columns: five runs with the new order switched off and one with it on. In the [agent test](#agents), four agents take about as long as before: 41.3 seconds without the new order and 40.1 with it on the RTX 2080 Ti, 23.6 and 23.7 on the GX10, 9.7 and 9.5 on the RTX 5090.
 
 An answer that is already being written can still pause while the server reads a batch of the long prompt. The longest pause was 0.75 seconds on the RTX 2080 Ti and 0.39 on the GX10 (median of three trials). Smaller batches would shorten the pause, but they slow the agents down. When we limited each step to 512 prompt tokens on the RTX 2080 Ti, the pause dropped to 0.25 seconds, but four agents took 27 percent longer.
 
@@ -638,21 +638,21 @@ An answer that is already being written can still pause while the server reads a
 
 ### Same answers?
 
-On the RTX 2080 Ti, the checksums of the logits match between `e9` and `e10` in all six combinations of users and tokens we tested, from 1 to 8 tokens per step.
+On the RTX 2080 Ti, the checksums of the logits match between 0.7 and 0.8 in all six combinations of users and tokens we tested, from 1 to 8 tokens per step.
 
-We also sent 103 test requests to both versions on the RTX 2080 Ti and the RTX 5090. On the GX10 we sent them to `e10` with the new order off and on. Every reply used only the tools it was given and kept to its schema and its thinking limit. Without speculation, 102 of the 103 answers were identical on both the RTX 2080 Ti and the RTX 5090. With MTP 1, 100 were identical on the RTX 2080 Ti and all 103 on the RTX 5090. With the draft model, answers can change from run to run even within one version: on both the GX10 and the RTX 5090, two runs of `e8` agreed on 72 of the 103 answers. With the new order, 73 answers stayed the same on the GX10 and 66 on the RTX 5090.
+We also sent 103 test requests to both versions on the RTX 2080 Ti and the RTX 5090. On the GX10 we sent them to 0.8 with the new order off and on. Every reply used only the tools it was given and kept to its schema and its thinking limit. Without speculation, 102 of the 103 answers were identical on both the RTX 2080 Ti and the RTX 5090. With MTP 1, 100 were identical on the RTX 2080 Ti and all 103 on the RTX 5090. With the draft model, answers can change from run to run even within one version: on both the GX10 and the RTX 5090, two runs of version 0.6 agreed on 72 of the 103 answers. With the new order, 73 answers stayed the same on the GX10 and 66 on the RTX 5090.
 
-When several prompts arrive together, `e10` splits them into steps differently. As with any change in batch size, the last digits of the logits can shift, which can change the wording of an answer.
+When several prompts arrive together, version 0.8 splits them into steps differently. As with any change in batch size, the last digits of the logits can shift, which can change the wording of an answer.
 
 ## Faster long prompts and cheaper speculation (December 29, 2026)
 
-Version `e11` reads long prompts faster on all three cards, and it makes speculation cheaper when several people use the server at once. The commands and the model file stay the same.
+Version 0.9 reads long prompts faster on all three cards, and it makes speculation cheaper when several people use the server at once. The commands and the model file stay the same.
 
 **Each input is read from memory fewer times.** On the GX10, reading a long prompt is mostly a matter of how often the same bytes come from memory. In the long 8-bit kernel, blocks that run at the same time now work on neighbouring tiles, so they share the rows they load. The expert kernels do the same with tiles belonging to the same expert, and the sparse attention kernel groups its tiles by key/value head.
 
-**The MTP layer does less work while reading prompts.** It has to store its keys and values for every prompt token, but nobody needs its output at that stage. `e11` stops after storing them. This helps on every card.
+**The MTP layer does less work while reading prompts.** It has to store its keys and values for every prompt token, but nobody needs its output at that stage. Version 0.9 stops after storing them. This helps on every card.
 
-**Users with different token counts no longer slow each other down.** With speculation on, most users add a word and its guesses to a step, while a new user adds the last four tokens of their prompt. llama.cpp can't cut any of these in the middle, so it used to fall back to one pass per user: 16 passes for 16 users. `e11` batches users with the same token count together, so this example takes just two passes.
+**Users with different token counts no longer slow each other down.** With speculation on, most users add a word and its guesses to a step, while a new user adds the last four tokens of their prompt. llama.cpp can't cut any of these in the middle, so it used to fall back to one pass per user: 16 passes for 16 users. Version 0.9 batches users with the same token count together, so this example takes just two passes.
 
 **Long prompts with a draft model no longer wait on the host.** The model and the draft model share their working memory, so each used to wait until the other was done before it prepared its next batch. A long batch can now be queued on the GPU behind the other model, and the host prepares the next one in the meantime.
 
@@ -660,7 +660,7 @@ Version `e11` reads long prompts faster on all three cards, and it makes specula
 
 Seconds to read a prompt of the given length on an otherwise idle server, with speculation on:
 
-| | Tokens | `e10` | `e11` |
+| | Tokens | Version 0.8 | Version 0.9 |
 |---|---:|---:|---:|
 | **RTX 2080 Ti**, MTP 1 | 7,691 | 2.86 | **2.74** |
 | | 64,523 | 25.2 | **23.7** |
@@ -674,7 +674,7 @@ Seconds to read a prompt of the given length on an otherwise idle server, with s
 
 Combined output speed of all users, thinking off, in the order old, new, new, old:
 
-| | Users | `e10` | `e11` |
+| | Users | Version 0.8 | Version 0.9 |
 |---|---:|---:|---:|
 | **RTX 2080 Ti**, MTP 1 | 1 | 123 | **126** |
 | | 4 | 207 | **212** |
@@ -709,7 +709,7 @@ On the RTX 5090, the draft model pays off for one to four users. With eight user
 
 ### Same answers?
 
-For steps of up to 16 tokens, the logits have the same checksums as in `e10` on the RTX 5090. On the GX10 we compared all 248,320 logits at 40 positions in a long document, and they were identical.
+For steps of up to 16 tokens, the logits have the same checksums as in 0.8 on the RTX 5090. On the GX10 we compared all 248,320 logits at 40 positions in a long document, and they were identical.
 
 Larger steps on the RTX 5090 now go through different kernels, which add the numbers in a different order. To see whether that hurts quality, we compared the most likely next token against the original 16-bit model at 27,130 positions, with 40 tokens per step. They agreed at 93.18 percent of the positions with the old kernels and at 93.29 percent with the new ones.
 

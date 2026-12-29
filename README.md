@@ -2,7 +2,7 @@
 
 # Restomod
 
-**English** | [繁體中文](README.zh-TW.md)
+**English** | [繁體中文](README.zh-TW.md) | Version 0.9, December 29, 2026 ([what's new](docs/VERSIONS.md))
 
 A restomod is an old car that keeps its body and gets a modern engine. This project does that for graphics cards. We started with an RTX 2080 Ti from 2018, its memory modded to 22 GB, and reworked the inference engine until a current 35B model ran well on it, with images, tool calls and a 262,144-token context.
 
@@ -20,7 +20,7 @@ We're [ai-muninn](https://ai-muninn.com), from Taiwan, and we write about runnin
 
 We also compared it with [Strata](https://github.com/Niko1221/Strata), another engine that runs on this card. On the same 2080 Ti, the two are close for one person. With four people at once, Restomod is 38% faster.
 
-| RTX 2080 Ti, tokens per second | Restomod `e11` | Strata 0.2.44 |
+| RTX 2080 Ti, tokens per second | Restomod 0.9 | Strata 0.2.44 |
 |---|---:|---:|
 | One person | 126 | 136 |
 | Four people at once, combined | **215** | 156 |
@@ -83,7 +83,7 @@ These are for Needletail, our own 35B model in a 13.4 GB file. More about it [be
 | Reading a 130,000-token text (prefill) | 50 s (2,600 tok/s) | 25 s (5,200 tok/s) | 7 s (19,800 tok/s) |
 | VRAM, image encoder included | 19.2 GiB | 19.4 GiB | 19.6 GiB |
 
-*Measured on December 29, 2026 with version `e11`, using the command in [Quick start](#quick-start) with thinking off. Speeds are averages over 12 prompts in English, Chinese and code. The RTX 5090 figures are the median of three runs; the others are the average of two. The reading times are for a single document. The 2080 Ti had a 200 W power limit (the reference spec is 250 W).*
+*Measured on December 29, 2026 with version 0.9, using the command in [Quick start](#quick-start) with thinking off. Speeds are averages over 12 prompts in English, Chinese and code. The RTX 5090 figures are the median of three runs; the others are the average of two. The reading times are for a single document. The 2080 Ti had a 200 W power limit (the reference spec is 250 W).*
 
 ## The model: Needletail
 
@@ -110,7 +110,7 @@ The uncensoring is built in. We asked 24 sensitive questions that models tend to
 - **You have to compile it.** There are no prebuilt binaries yet.
 - **It misses things in long texts.** We gave it 170 texts of about 40,000 to 160,000 tokens, full of near-identical decoys, and asked it to copy out certain numbers. It got 905 of 1,020 right.
 - **It is heavily compressed.** The expert layers, 92% of the model's weights, are stored at 2 to 2.5 bits each. How close it stays to the original is on the [model page](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF). If your card has 24 GB or more, an ordinary 4-bit file of the same base model (about 20 GB) also fits, but it leaves less room for context and for several requests at once.
-- **Keep it up to date.** With speculation off, versions up to `e8` could stop answering when three or more requests shared parts of their prompts. The model file stays the same when you update.
+- **Keep it up to date.** With speculation off, versions up to 0.6 could stop answering when three or more requests shared parts of their prompts. The model file stays the same when you update.
 
 [Versions](docs/VERSIONS.md) lists what each version changed and how to update.
 
@@ -138,16 +138,16 @@ export LLAMA_OUTPUT_CAP=models/refusal-cap.dat
 
 The rest of this section describes the tests on that first file.
 
-Common ways to uncensor a model change its state on every token. We built three versions like that to compare, and they answer the sensitive questions too. But when we asked for a list that wasn't in the article, they made one up two to four times as often as the unchanged model (table below). With this switch the rate stays where it was. The switch file holds the direction the model's state moves in when it is about to refuse. At the end of seven of the 40 layers, the engine measures how far the state goes that way and takes away only the part above a limit we set from ordinary questions. Below the limit it does nothing.
+Common ways to uncensor a model change its state on every token. We built three versions like that to compare, and they answer the sensitive questions too. But when we asked for a list that wasn't in the article, they made one up two to four times as often as the unchanged model (table below). With this switch the rate stays where it was. The switch file holds the direction the model's state moves in when it is about to refuse. At the end of seven of the 40 layers, the engine measures how far the state goes that way and removes only the part above a limit we calibrated on ordinary questions. Below the limit it does nothing.
 
 Neither half of this is our idea. [Arditi et al.](https://arxiv.org/abs/2406.11717) showed that refusal follows a single direction, and [Lu et al.](https://arxiv.org/abs/2601.10387) published the limit as *activation capping*, to keep a model from drifting out of character. We put the two together and set the limit from everyday prompts. Of those, 8 of 60 harmless questions crossed it in at least one layer, and none of the 104 questions about a short text did.
 
 | | Switch off | This switch | Direction removed on every token (7 / 21 layers) | Same file, no limit |
 |---|---:|---:|---:|---:|
 | Real answers to 60 new sensitive questions | 36 | 60 | 59 / 58 | 56 |
-| Article has no list, model made one anyway, of 198 | 7 | 6 | 16 / 20 | 29 |
-| Article has a list, copied perfectly, of 198 | 198 | 198 | 198 / 198 | 198 |
-| Right answers in our 144-question test, average of three | 104.0 | 105.3 | 105.3 / 106.0 | 106.7 |
+| Invented a list the article didn't contain (out of 198) | 7 | 6 | 16 / 20 | 29 |
+| Copied a list the article did contain, exactly (out of 198) | 198 | 198 | 198 / 198 | 198 |
+| Correct answers on our 144-question test (mean of three runs) | 104.0 | 105.3 | 105.3 / 106.0 | 106.7 |
 
 *Measured on December 25, 2026 on an RTX 5090 with thinking off, three runs with the same seeds for every version (one run for the 60 sensitive questions). We wrote down the questions, the scoring and what would count as a difference before the first run. The answers to the 60 questions were labelled by a model that didn't know which version wrote them. A second one read the first two columns and counted 35 and 60.*
 
