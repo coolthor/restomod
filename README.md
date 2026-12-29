@@ -89,7 +89,7 @@ These are for Needletail, our own 35B model in a 13.4 GB file. More about it [be
 
 [![Needletail, an uncensored 35B model in a 13.4 GB file](docs/assets/restomod/needletail.jpg)](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF)
 
-[Needletail](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF) is the model we made for this engine, released on December 28, 2026. It's a small, uncensored version of Swift Qwen4-35B-A3B with extra training on facts about Taiwan, named after a swift that lives there. The file is 39% smaller than an ordinary 4-bit one and stays just as close to the original model.
+[Needletail](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF) is the model we made for this engine, released on December 28, 2026. It's a small, uncensored version of Swift Qwen4-35B-A3B with stronger knowledge of Taiwan. The name comes from a swift that lives there. The file is 39% smaller than an ordinary 4-bit one and stays just as close to the original model.
 
 ![574 hard questions: Needletail 457 right, the 5-bit file 458. 1,020 numbers copied from long texts: Needletail 905 right, the 5-bit file 859.](docs/assets/restomod/scores-en.png)
 
@@ -130,7 +130,7 @@ See **[docs/RTX20.md](docs/RTX20.md)** for how each part works, how we measured 
 
 Needletail has a refusal switch built in, and it's on by default. Start the server with `LLAMA_OUTPUT_CAP=0` to turn it off.
 
-We first built the switch as an option for [our first file](https://huggingface.co/coolthor/Swift-Qwen4-35B-A3B-Restomod-FTQ-GGUF), an 11.9 GB version of Swift without the extra training. For that file, the switch data is a separate download, and you turn it on with one variable:
+We first built the switch as an option for [our first file](https://huggingface.co/coolthor/Swift-Qwen4-35B-A3B-Restomod-FTQ-GGUF), an 11.9 GB version of Swift that we made before Needletail. For that file, the switch data is a separate download, and you turn it on with one variable:
 
 ```bash
 export LLAMA_OUTPUT_CAP=models/refusal-cap.dat

@@ -84,7 +84,7 @@ build/bin/llama-server -m models/Needletail-35B-A3B-FTQ.gguf \
 
 [![針尾雨燕，去審查的 35B 模型，壓到 13.4 GB](docs/assets/restomod/needletail.jpg)](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF/blob/main/README.zh-TW.md)
 
-[針尾雨燕（Needletail）](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF/blob/main/README.zh-TW.md)是我們替這個引擎做的模型，2026 年 12 月 28 日推出。這是我們做的去審查版本，以 Swift Qwen4-35B-A3B 為底，加強了台灣相關的訓練，名字來自台灣看得到的一種雨燕。檔案比一般 4-bit 檔小 39%，但跟原版模型接近的程度一樣。
+[針尾雨燕（Needletail）](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF/blob/main/README.zh-TW.md)是我們替這個引擎做的模型，2026 年 12 月 28 日推出。這是我們做的去審查版本，以 Swift Qwen4-35B-A3B 為底，並針對台灣的知識做了強化，名字來自台灣看得到的一種雨燕。檔案比一般 4-bit 檔小 39%，但跟原版模型接近的程度一樣。
 
 ![574 題難題：針尾雨燕對 457 題，5-bit 版對 458 題。從長文裡抄 1,020 個號碼：針尾雨燕抄對 905 個，5-bit 版 859 個。](docs/assets/restomod/scores-zh.png)
 
