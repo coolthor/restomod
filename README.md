@@ -10,6 +10,8 @@ The same code and the same model file are now tuned for an RTX 5090 and an ASUS 
 
 We're [ai-muninn](https://ai-muninn.com), and we write about running AI on our own machines. We run Restomod at home on two RTX 2080 Tis and an ASUS GX10.
 
+**If Restomod is useful to you, please star this repo and like [Needletail on Hugging Face](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF).** That helps others find both. If you know someone with an older GPU, pass this page along.
+
 ## What you get
 
 - **A 35B model on one graphics card.** The model file is 13.4 GB, 39% smaller than an ordinary 4-bit one, and it stays just as close to the original model.

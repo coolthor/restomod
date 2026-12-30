@@ -10,6 +10,8 @@ Restomod 是改裝車的一種玩法：老車的外殼留著，裡面換上現�
 
 我們是 [ai-muninn](https://ai-muninn.com/zh-TW)，平常寫的是怎麼在自己的機器上跑 AI。家裡兩張 RTX 2080 Ti 和一台華碩 GX10 都有在跑 Restomod。
 
+**覺得有用的話，請幫這個專案點一顆星，也到 [Hugging Face 的針尾雨燕頁面](https://huggingface.co/coolthor/Needletail-Qwen4-35B-A3B-Uncensored-FTQ-GGUF)按個愛心**，讓更多人找得到。朋友手邊也有舊顯卡的話，歡迎把這頁傳給他們。
+
 ## 有什麼好處
 
 - **一張顯卡就能跑 35B 模型。** 模型檔 13.4 GB，比一般 4-bit 檔小 39%，跟原版模型接近的程度一樣。
