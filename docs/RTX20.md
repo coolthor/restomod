@@ -118,7 +118,8 @@ With a draft model, the gain for a single request depends on the text. JSON ran 
 2. Patch and build llama.cpp. Run this and step 3 from the root of this repo. The patch applies to commit `4e8364014` of upstream's [llama.cpp fork](https://github.com/lifeiteng/llama.cpp/tree/ftq).
 
    ```bash
-   git -C /path/to/llama.cpp checkout 4e8364014
+   git -C /path/to/llama.cpp fetch origin 4e8364014840a02a90b23e8f764a39579cc444b4
+   git -C /path/to/llama.cpp checkout 4e8364014840a02a90b23e8f764a39579cc444b4
    git -C /path/to/llama.cpp apply "$PWD/tools/rtx20/llama.cpp-4e8364014.patch"
    ```
 

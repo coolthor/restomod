@@ -56,7 +56,8 @@ Restomod 是改裝車的一種玩法：老車的外殼留著，裡面換上現�
 git clone https://github.com/coolthor/restomod
 git clone --branch ftq --single-branch https://github.com/lifeiteng/llama.cpp
 cd llama.cpp
-git checkout 4e8364014
+git fetch origin 4e8364014840a02a90b23e8f764a39579cc444b4
+git checkout 4e8364014840a02a90b23e8f764a39579cc444b4
 git apply ../restomod/tools/rtx20/llama.cpp-4e8364014.patch
 
 # CMAKE_CUDA_ARCHITECTURES:RTX 20 系列填 75,RTX 50 系列填 120,DGX Spark 和 GX10 填 121

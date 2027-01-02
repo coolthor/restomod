@@ -51,7 +51,8 @@ You need Linux or WSL2, an NVIDIA card with about 20 GiB of free VRAM, about 12 
 git clone https://github.com/coolthor/restomod
 git clone --branch ftq --single-branch https://github.com/lifeiteng/llama.cpp
 cd llama.cpp
-git checkout 4e8364014
+git fetch origin 4e8364014840a02a90b23e8f764a39579cc444b4
+git checkout 4e8364014840a02a90b23e8f764a39579cc444b4
 git apply ../restomod/tools/rtx20/llama.cpp-4e8364014.patch
 
 # CMAKE_CUDA_ARCHITECTURES: 75 for RTX 20 series, 120 for RTX 50 series, 121 for DGX Spark and GX10
